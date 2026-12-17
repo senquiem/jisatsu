@@ -1,5 +1,5 @@
 // Service worker minimal : réseau d'abord, cache en secours (coquille hors-ligne).
-const CACHE = 'jisatsu-v2';
+const CACHE = 'jisatsu-v3';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (event) => {
