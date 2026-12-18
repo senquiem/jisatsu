@@ -1,0 +1,14 @@
+{
+  "appId": "app.miside.chat",
+  "appName": "MiSide",
+  "webDir": "www",
+  "backgroundColor": "#14154A",
+  "server": {
+    "url": "https://senquiem.github.io/jisatsu/",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

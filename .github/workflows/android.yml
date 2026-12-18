@@ -1,0 +1,54 @@
+name: App Android
+
+on:
+  push:
+    branches: [main]
+    paths: ['app-android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Dépendances
+        run: npm install --no-audit --no-fund
+      - name: Projet Android
+        run: |
+          npx cap add android
+          npx @capacitor/assets generate --android --iconBackgroundColor '#14154A' --iconBackgroundColorDark '#14154A' --splashBackgroundColor '#14154A' --splashBackgroundColorDark '#14154A'
+          npx cap sync android
+      - name: Permissions micro / caméra + version
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<uses-permission android:name="android.permission.INTERNET" />#<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />#' $M
+          grep -c RECORD_AUDIO $M
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/; s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
+      - name: Compilation
+        run: cd android && ./gradlew assembleRelease --no-daemon
+      - name: Signature
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -keystore ks.jks -alias miside -keyalg RSA -keysize 2048 -validity 10000 -storepass "$PASS" -keypass "$PASS" -dname "CN=MiSide, O=MiSide"
+          $BT/zipalign -p -f 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          $BT/apksigner sign --ks ks.jks --ks-key-alias miside --ks-pass pass:$PASS --key-pass pass:$PASS --out MiSide.apk aligned.apk
+          $BT/apksigner verify MiSide.apk
+          ls -la MiSide.apk
+      - name: Publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "android-${{ github.run_number }}" MiSide.apk --title "MiSide pour Android" --notes "Télécharge MiSide.apk et ouvre-le pour l'installer." --latest
