@@ -12,6 +12,9 @@
 #    MISIDE_SRC=/chemin/local          utiliser un dossier serveur déjà présent (pas de téléchargement)
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
+# Tout le script est dans main() : bash le lit en entier avant de l'exécuter,
+# donc aucune commande (docker run, apt…) ne peut « avaler » la suite via curl | bash.
+main() {
 
 BASE=/opt/miside
 ENV_FILE=$BASE/.env
@@ -109,8 +112,7 @@ ok "IP publique : $PUBLIC_IP — domaine : $DOMAIN"
 
 # ── 5. Secrets (générés ici, jamais dans git) ────────────────────────────────
 say "Secrets"
-FIRST_INSTALL=0
-[ -f "$ENV_FILE" ] || FIRST_INSTALL=1
+SECRETS_SHOWN=$(get_env SECRETS_SHOWN); [ "$SECRETS_SHOWN" = 1 ] || SECRETS_SHOWN=0
 IP_HASH_SECRET=$(get_env IP_HASH_SECRET); [ -n "$IP_HASH_SECRET" ] || IP_HASH_SECRET=$(openssl rand -hex 32)
 ADMIN_TOKEN=$(get_env ADMIN_TOKEN);       [ -n "$ADMIN_TOKEN" ]    || ADMIN_TOKEN=$(openssl rand -hex 32)
 TURN_SECRET=$(get_env TURN_SECRET);       [ -n "$TURN_SECRET" ]    || TURN_SECRET=$(openssl rand -hex 32)
@@ -128,6 +130,7 @@ TURN_SECRET=$TURN_SECRET
 LEGAL_LOG_PUBLIC_KEY=$LEGAL_LOG_PUBLIC_KEY
 RELAY_DATA_DIR=$BASE/data
 LEGAL_LOG_DIR=$BASE/legal
+SECRETS_SHOWN=$SECRETS_SHOWN
 EXTERNAL_IP=$PUBLIC_IP
 EOF
   chmod 600 "$ENV_FILE"; chown root:root "$ENV_FILE"
@@ -140,8 +143,8 @@ say "Construction de l'image du relais (1 à 3 minutes)"
 "${COMPOSE[@]}" build --quiet relay
 ok "image prête"
 LEGAL_PRIVATE_KEY=""
-if [ -z "$LEGAL_LOG_PUBLIC_KEY" ]; then
-  KEYS=$("${COMPOSE[@]}" run --rm --no-deps -T relay node --import tsx scripts/legal-keygen.ts)
+if [ -z "$LEGAL_LOG_PUBLIC_KEY" ] || [ "$SECRETS_SHOWN" != 1 ]; then
+  KEYS=$("${COMPOSE[@]}" run --rm --no-deps -T relay node --import tsx scripts/legal-keygen.ts </dev/null)
   LEGAL_LOG_PUBLIC_KEY=$(echo "$KEYS" | awk '/PUBLIQUE/{getline; getline; print; exit}')
   LEGAL_PRIVATE_KEY=$(echo "$KEYS" | awk '/PRIVÉE/{getline; getline; print; exit}')
   [ -n "$LEGAL_LOG_PUBLIC_KEY" ] || die "Génération de la clé du journal légal impossible."
@@ -225,7 +228,7 @@ echo "Identifiants TURN : délivrés automatiquement par le relais, sur cette m�
 echo "  (message {\"t\":\"turn\"} sur wss://$DOMAIN/ws — identifiants valables 10 min, aucune clé dans l'app)."
 echo "  Serveurs TURN : turn:$DOMAIN:3478 (udp/tcp) et turns:$DOMAIN:5349"
 echo
-if [ "$FIRST_INSTALL" = 1 ]; then
+if [ "$SECRETS_SHOWN" != 1 ]; then
   echo "Jeton d'administration (déjà enregistré dans $ENV_FILE, affiché une seule fois) :"
   echo "  $ADMIN_TOKEN"
   echo
@@ -240,3 +243,6 @@ if [ -n "$LEGAL_PRIVATE_KEY" ]; then
 fi
 echo "Modération :  sudo miside-mod list     (aide : sudo miside-mod)"
 echo "Mise à jour : relancez la même commande d'installation."
+SECRETS_SHOWN=1; write_env
+}
+main "$@" </dev/null
