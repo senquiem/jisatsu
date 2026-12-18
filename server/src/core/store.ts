@@ -6,7 +6,9 @@
  *  - offline_queue : enveloppes chiffrées en attente (destinataire, expéditeur, blob opaque) — 30 j max,
  *                    supprimées dès accusé de réception ;
  *  - reports       : signalements (ce que le signalant choisit d'envoyer) — 180 j max ;
- *  - bans          : ids / empreintes d'IP bannis, avec date de fin.
+ *  - bans          : ids / empreintes d'IP bannis, avec date de fin ;
+ *  - avoid         : exclusions de mise en relation entre deux empreintes d'IP (signalement / blocage
+ *                    d'un inconnu), symétriques, 24 h.
  * Pas de liste d'amis, pas de présence, pas d'historique de mise en relation, pas de contenu en clair.
  */
 
@@ -51,8 +53,18 @@ export interface BanRow {
   ts: number;
 }
 
+export interface QueueCaps {
+  /** Par destinataire. */
+  maxCount: number;
+  maxBytes: number;
+  /** Par couple (expéditeur, destinataire) : un seul expéditeur ne peut pas remplir la file d'un autre. */
+  maxPerPair: number;
+}
+
 export interface RelayStore {
-  queuePut(to: string, sender: string, env: string, ts: number, expires: number, caps: { maxCount: number; maxBytes: number }): Promise<'ok' | 'full'>;
+  queuePut(to: string, sender: string, env: string, ts: number, expires: number, caps: QueueCaps): Promise<'ok' | 'full'>;
+  /** Total des octets en file (non expirés compris : c'est l'occupation disque qui compte). */
+  queueTotalBytes(): Promise<number>;
   queueTake(to: string, afterQid: number, limit: number, now: number): Promise<QueuedRow[]>;
   queueAck(to: string, qids: number[]): Promise<void>;
   reportAdd(r: ReportInput): Promise<void>;
@@ -63,6 +75,9 @@ export interface RelayStore {
   banRemove(kind: 'id' | 'ip', value: string): Promise<boolean>;
   banList(now: number): Promise<BanRow[]>;
   isBanned(id: string | null, ipHash: string | null, now: number): Promise<BanRow | null>;
+  /** Exclusion symétrique (a, b) jusqu'à `until` ; au plus `capPerIp` exclusions actives par empreinte (les plus anciennes sautent). */
+  avoidAdd(a: string, b: string, until: number, now: number, capPerIp: number): Promise<void>;
+  avoidList(now: number): Promise<Array<{ a: string; b: string; until: number }>>;
   purge(now: number, reportTtlMs: number): Promise<void>;
   stats(now: number): Promise<{ queued: number; queuedBytes: number; reportsOpen: number; bans: number }>;
 }
@@ -79,6 +94,7 @@ CREATE TABLE IF NOT EXISTS offline_queue (
 );
 CREATE INDEX IF NOT EXISTS oq_recipient ON offline_queue(recipient, qid);
 CREATE INDEX IF NOT EXISTS oq_expires ON offline_queue(expires);
+CREATE INDEX IF NOT EXISTS oq_pair ON offline_queue(recipient, sender);
 CREATE TABLE IF NOT EXISTS reports (
   ref TEXT PRIMARY KEY,
   ts INTEGER NOT NULL,
@@ -94,6 +110,14 @@ CREATE TABLE IF NOT EXISTS reports (
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS reports_ts ON reports(ts);
+CREATE TABLE IF NOT EXISTS avoid (
+  a TEXT NOT NULL,
+  b TEXT NOT NULL,
+  until INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (a, b)
+);
+CREATE INDEX IF NOT EXISTS avoid_b ON avoid(b);
 CREATE TABLE IF NOT EXISTS bans (
   kind TEXT NOT NULL,
   value TEXT NOT NULL,
@@ -139,12 +163,19 @@ export class SqlRelayStore implements RelayStore {
     db.script(RELAY_SCHEMA);
   }
 
-  async queuePut(to: string, sender: string, env: string, ts: number, expires: number, caps: { maxCount: number; maxBytes: number }): Promise<'ok' | 'full'> {
+  async queuePut(to: string, sender: string, env: string, ts: number, expires: number, caps: QueueCaps): Promise<'ok' | 'full'> {
     const bytes = env.length;
+    const [pair] = this.db.query<{ n: number }>('SELECT COUNT(*) AS n FROM offline_queue WHERE recipient = ? AND sender = ? AND expires > ?', to, sender, ts);
+    if (Number(pair?.n ?? 0) >= caps.maxPerPair) return 'full';
     const [row] = this.db.query<{ n: number; b: number | null }>('SELECT COUNT(*) AS n, SUM(bytes) AS b FROM offline_queue WHERE recipient = ? AND expires > ?', to, ts);
     if (Number(row?.n ?? 0) >= caps.maxCount || Number(row?.b ?? 0) + bytes > caps.maxBytes) return 'full';
     this.db.query('INSERT INTO offline_queue (recipient, sender, env, bytes, ts, expires) VALUES (?, ?, ?, ?, ?, ?)', to, sender, env, bytes, ts, expires);
     return 'ok';
+  }
+
+  async queueTotalBytes(): Promise<number> {
+    const [q] = this.db.query<{ b: number | null }>('SELECT SUM(bytes) AS b FROM offline_queue');
+    return Number(q?.b ?? 0);
   }
 
   async queueTake(to: string, afterQid: number, limit: number, now: number): Promise<QueuedRow[]> {
@@ -216,7 +247,23 @@ export class SqlRelayStore implements RelayStore {
     return b ?? null;
   }
 
+  async avoidAdd(a: string, b: string, until: number, now: number, capPerIp: number): Promise<void> {
+    const [x, y] = a < b ? [a, b] : [b, a];
+    this.db.query('INSERT OR REPLACE INTO avoid (a, b, until, ts) VALUES (?, ?, ?, ?)', x, y, until, now);
+    for (const ip of [x, y]) {
+      this.db.query('DELETE FROM avoid WHERE (a = ? OR b = ?) AND until <= ?', ip, ip, now);
+      const [r] = this.db.query<{ n: number }>('SELECT COUNT(*) AS n FROM avoid WHERE a = ? OR b = ?', ip, ip);
+      const extra = Number(r?.n ?? 0) - capPerIp;
+      if (extra > 0) this.db.query('DELETE FROM avoid WHERE rowid IN (SELECT rowid FROM avoid WHERE a = ? OR b = ? ORDER BY ts ASC, rowid ASC LIMIT ?)', ip, ip, extra);
+    }
+  }
+
+  async avoidList(now: number): Promise<Array<{ a: string; b: string; until: number }>> {
+    return this.db.query<{ a: string; b: string; until: number }>('SELECT a, b, until FROM avoid WHERE until > ?', now).map((r) => ({ a: r.a, b: r.b, until: Number(r.until) }));
+  }
+
   async purge(now: number, reportTtlMs: number): Promise<void> {
+    this.db.query('DELETE FROM avoid WHERE until <= ?', now);
     this.db.query('DELETE FROM offline_queue WHERE expires <= ?', now);
     this.db.query('DELETE FROM reports WHERE ts <= ?', now - reportTtlMs);
     this.db.query('DELETE FROM bans WHERE until <= ?', now);

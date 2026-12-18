@@ -67,6 +67,12 @@ export interface RelayReport {
 export type RelayTransport = Transport & {
   iceServers(): Promise<RTCIceServer[] | null>;
   report(r: RelayReport): Promise<boolean>;
+  /**
+   * Demande au relais de ne plus jamais nous apparier avec ce pair (id éphémère) : 24 h, entre adresses IP,
+   * symétrique. Pendant la rencontre et jusqu'à ~5 min après. Un signalement fait déjà la même chose.
+   * Envoi sans attente de réponse (le relais répond {t:'avoid-ok'} ou {t:'err', code:'bad-target'}).
+   */
+  avoid(target: string): boolean;
 };
 
 export const relayUrl = (): string | null => {
@@ -328,7 +334,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       while (pendingTurn.length && !pending.has(pendingTurn[0])) pendingTurn.shift();
       ref = pendingTurn.shift();
     }
-    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'err')) {
+    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'avoid-ok' || m.t === 'err')) {
       pending.get(ref)?.(m);
       pending.delete(ref);
       return;
@@ -586,6 +592,18 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       });
       return !!r && r.t === 'report-ok';
     },
+
+    // avoidPeer: doit rester identique à onde/src/services/relayTransport.ts (même forme d'API)
+    avoid: (target) => {
+      if (!/^[0-9a-f]{40}$/.test(target)) return false;
+      const all = [...links.values()].map((e) => e.link).filter((l) => l.kind !== 'presence');
+      // De préférence la connexion éphémère qui l'a rencontré ; sinon une autre (même IP) : le relais
+      // se souvient ~5 min des rencontres récentes de cette adresse, même si la connexion a été fermée.
+      const link = all.find((l) => l.kind === 'eph' && l.peers.has(target)) ?? all.find((l) => l.kind === 'eph') ?? all.find((l) => l.kind === 'main');
+      if (!link) return false;
+      link.send({ t: 'avoid', target });
+      return true;
+    },
   };
   let iceCache: { servers: RTCIceServer[]; until: number } | null = null;
   active = transport;
@@ -600,3 +618,7 @@ export const relayIceServers = (): Promise<RTCIceServer[] | null> => active?.ice
 
 /** Envoie un signalement au relais de modération. */
 export const submitRelayReport = (r: RelayReport): Promise<boolean> => active?.report(r) ?? Promise.resolve(false);
+
+// avoidPeer: doit rester identique à onde/src/services/relayTransport.ts
+/** Ne plus être apparié avec ce pair (id éphémère) — voir RelayTransport.avoid. */
+export const avoidPeer = (target: string): boolean => active?.avoid(target) ?? false;

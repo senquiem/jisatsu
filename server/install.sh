@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
 #  MiSide — installation du relais (signalisation + TURN + HTTPS) sur un VPS.
-#  Ubuntu 22.04 / 24.04, Debian 11 / 12. Relançable sans risque (idempotent).
+#  Ubuntu 22.04 / 24.04, Debian 11 / 12 / 13. Relançable sans risque (idempotent).
 #
 #    curl -fsSL https://raw.githubusercontent.com/senquiem/jisatsu/main/server/install.sh | sudo bash
 #
 #  Options (variables d'environnement, toutes facultatives) :
 #    MISIDE_DOMAIN=relais.monsite.fr   domaine à utiliser (défaut : hostname -f, sinon <ip>.sslip.io)
-#    MISIDE_APP_ORIGIN=https://senquiem.github.io   n'accepter que l'app (défaut : tout accepter)
+#    MISIDE_APP_ORIGIN=https://senquiem.github.io   origine(s) de l'app acceptée(s), séparées par des
+#                                      virgules (défaut : https://senquiem.github.io ; « * » = toutes)
 #    MISIDE_REPO=https://github.com/senquiem/jisatsu.git   MISIDE_BRANCH=main   MISIDE_SUBDIR=server
 #    MISIDE_SRC=/chemin/local          utiliser un dossier serveur déjà présent (pas de téléchargement)
+#    MISIDE_LEGAL_SIZE_MB=2048         taille du système de fichiers dédié au journal légal
+#    MISIDE_LEGAL_LOOP=0               ne pas créer ce système de fichiers dédié
+#    MISIDE_LEGAL_REKEY=1              forcer une NOUVELLE clé du journal légal (rotation volontaire)
+#    MISIDE_SSH_HARDEN=0               ne pas toucher à la configuration SSH
+#    MISIDE_SSH_MAXAUTHTRIES=3         essais d'authentification SSH par connexion
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 # Tout le script est dans main() : bash le lit en entier avant de l'exécuter,
@@ -22,6 +28,11 @@ REPO=${MISIDE_REPO:-https://github.com/senquiem/jisatsu.git}
 BRANCH=${MISIDE_BRANCH:-main}
 SUBDIR=${MISIDE_SUBDIR:-server}
 PROJECT=miside
+DEFAULT_APP_ORIGIN=https://senquiem.github.io
+LEGAL_DIR=$BASE/legal
+LEGAL_IMG=/var/lib/miside/legal.img
+LEGAL_SIZE_MB=${MISIDE_LEGAL_SIZE_MB:-2048}
+COTURN_CONF=$BASE/coturn/turnserver.conf
 
 say()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32m✔\033[0m %s\n' "$*"; }
@@ -32,17 +43,25 @@ die()  { printf '\n\033[31m✖ %s\033[0m\n' "$*" >&2; exit 1; }
 . /etc/os-release 2>/dev/null || die "Système non reconnu."
 case "${ID:-}" in ubuntu|debian) ;; *) die "Système non pris en charge : ${PRETTY_NAME:-inconnu} (Ubuntu ou Debian requis).";; esac
 export DEBIAN_FRONTEND=noninteractive
+case "$LEGAL_SIZE_MB" in ''|*[!0-9]*) die "MISIDE_LEGAL_SIZE_MB doit être un nombre (Mo).";; esac
 
 # ── 1. Paquets de base, mises à jour de sécurité automatiques ────────────────
 say "Paquets système et mises à jour de sécurité automatiques"
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git openssl unattended-upgrades cron >/dev/null
+apt-get install -y -qq ca-certificates curl git openssl unattended-upgrades cron \
+  ufw fail2ban python3-systemd e2fsprogs util-linux >/dev/null
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
-ok "unattended-upgrades activé"
+# Redémarrage automatique (seulement si une mise à jour l'exige : noyau, libc…), la nuit.
+# Les conteneurs repartent seuls (restart: unless-stopped).
+cat > /etc/apt/apt.conf.d/52miside-unattended <<'EOF'
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:30";
+EOF
+ok "unattended-upgrades activé (redémarrage automatique si nécessaire à 04:30)"
 
 # Journaux système : taille bornée
 mkdir -p /etc/systemd/journald.conf.d
@@ -87,12 +106,100 @@ else
 fi
 rm -rf "$BASE/server.old"; [ -d "$BASE/server" ] && mv "$BASE/server" "$BASE/server.old"
 mv "$BASE/server.new" "$BASE/server"; rm -rf "$BASE/server.old"
+mkdir -p "$BASE/data" "$LEGAL_DIR"
+
+# Journal légal sur un système de fichiers DÉDIÉ et borné (image ext4 montée en boucle) :
+# un flood de connexions ne peut pas remplir le disque du serveur avec des lignes non effaçables.
+relay_ids() {
+  docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=relay" 2>/dev/null || true
+}
+dir_has_data() { [ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null || true)" ]; }
+tree_sums() { (cd "$1" && find . -path ./lost+found -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum); }
+ensure_legal_fstab() {
+  if ! awk -v d="$LEGAL_DIR" '$1 !~ /^#/ && $2 == d { f = 1 } END { exit !f }' /etc/fstab; then
+    printf '%s %s ext4 loop,nodev,nosuid,noexec,nofail,x-systemd.before=docker.service 0 0\n' "$LEGAL_IMG" "$LEGAL_DIR" >> /etc/fstab
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+}
+setup_legal_fs() {
+  if [ "${MISIDE_LEGAL_LOOP:-1}" = 0 ]; then
+    warn "journal légal : système de fichiers dédié désactivé (MISIDE_LEGAL_LOOP=0)"
+    return 0
+  fi
+  if mountpoint -q "$LEGAL_DIR"; then
+    # Monté depuis notre image : on s'assure que la ligne fstab existe. Monté autrement : on n'y touche pas.
+    if [ -n "$(losetup -j "$LEGAL_IMG" 2>/dev/null || true)" ]; then ensure_legal_fstab; fi
+    ok "journal légal : système de fichiers dédié monté ($(df -h --output=size "$LEGAL_DIR" | tail -1 | tr -d ' '))"
+    return 0
+  fi
+  install -d -m 700 "$(dirname "$LEGAL_IMG")"
+  if [ ! -f "$LEGAL_IMG" ]; then
+    local avail
+    avail=$(df -Pm "$(dirname "$LEGAL_IMG")" | awk 'NR==2 {print $4}')
+    if [ "${avail:-0}" -lt $((LEGAL_SIZE_MB + 1024)) ]; then
+      warn "journal légal : espace disque insuffisant pour une image de ${LEGAL_SIZE_MB} Mo (+1 Go de marge) — journal laissé sur le disque principal"
+      return 0
+    fi
+    rm -f "$LEGAL_IMG.tmp"
+    # fallocate réserve réellement l'espace (un fichier creux pourrait encore remplir le disque).
+    fallocate -l "${LEGAL_SIZE_MB}M" "$LEGAL_IMG.tmp" 2>/dev/null || dd if=/dev/zero of="$LEGAL_IMG.tmp" bs=1M count="$LEGAL_SIZE_MB" status=none
+    chmod 600 "$LEGAL_IMG.tmp"
+    mkfs.ext4 -q -F -m 0 -L miside-legal "$LEGAL_IMG.tmp" >/dev/null
+    mv "$LEGAL_IMG.tmp" "$LEGAL_IMG"
+    ok "image ${LEGAL_SIZE_MB} Mo créée : $LEGAL_IMG"
+  fi
+  local stage ids="" backup
+  stage=$(mktemp -d /var/lib/miside/mnt.XXXXXX)
+  if ! mount -o loop,nodev,nosuid,noexec "$LEGAL_IMG" "$stage"; then
+    rmdir "$stage"
+    warn "journal légal : montage de $LEGAL_IMG impossible — journal laissé sur le disque principal"
+    return 0
+  fi
+  if dir_has_data "$LEGAL_DIR" && dir_has_data "$stage"; then
+    umount "$stage"; rmdir "$stage"
+    warn "journal légal : $LEGAL_DIR ET $LEGAL_IMG contiennent chacun des données — rien n'est déplacé."
+    warn "  Fusionnez à la main (le relais doit être arrêté), puis relancez ce script."
+    return 0
+  fi
+  if dir_has_data "$LEGAL_DIR"; then
+    # Migration : relais arrêté (base SQLite fermée proprement), copie, vérification par empreintes.
+    ids=$(relay_ids)
+    if [ -n "$ids" ]; then
+      # shellcheck disable=SC2086
+      docker stop -t 30 $ids >/dev/null
+    fi
+    cp -a "$LEGAL_DIR/." "$stage/"
+    sync
+    if [ "$(tree_sums "$LEGAL_DIR")" != "$(tree_sums "$stage")" ]; then
+      find "$stage" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} +
+      umount "$stage"; rmdir "$stage"
+      # shellcheck disable=SC2086
+      [ -z "$ids" ] || docker start $ids >/dev/null
+      warn "journal légal : copie vers l'image NON conforme — migration annulée, rien n'a changé."
+      return 0
+    fi
+    backup="$BASE/legal.pre-loop-$(date +%Y%m%d%H%M%S)"
+    mv "$LEGAL_DIR" "$backup"
+    chmod 700 "$backup"
+    mkdir -p "$LEGAL_DIR"
+    ok "journal légal copié dans l'image (copie de sécurité : $backup, supprimée automatiquement après 30 jours)"
+  fi
+  umount "$stage"; rmdir "$stage"
+  ensure_legal_fstab
+  mount "$LEGAL_DIR" 2>/dev/null || mount -o loop,nodev,nosuid,noexec "$LEGAL_IMG" "$LEGAL_DIR"
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker start $ids >/dev/null
+  ok "journal légal : système de fichiers dédié de ${LEGAL_SIZE_MB} Mo monté sur $LEGAL_DIR"
+}
+setup_legal_fs
+
 # Dossiers de données (uid 1000 = utilisateur « node » du conteneur)
-mkdir -p "$BASE/data" "$BASE/legal"
-chown -R 1000:1000 "$BASE/data" "$BASE/legal"
-chmod 700 "$BASE/data" "$BASE/legal"
+chown -R 1000:1000 "$BASE/data"
+chown 1000:1000 "$LEGAL_DIR"
+find "$LEGAL_DIR" -mindepth 1 -maxdepth 1 ! -name lost+found -exec chown -R 1000:1000 {} +
+chmod 700 "$BASE/data" "$LEGAL_DIR"
 chown -R miside:miside "$BASE/server"
-ok "code dans $BASE/server, données dans $BASE/data, journal légal dans $BASE/legal"
+ok "code dans $BASE/server, données dans $BASE/data, journal légal dans $LEGAL_DIR"
 
 # ── 4. Domaine ───────────────────────────────────────────────────────────────
 say "Adresse du serveur"
@@ -116,11 +223,14 @@ SECRETS_SHOWN=$(get_env SECRETS_SHOWN); [ "$SECRETS_SHOWN" = 1 ] || SECRETS_SHOW
 IP_HASH_SECRET=$(get_env IP_HASH_SECRET); [ -n "$IP_HASH_SECRET" ] || IP_HASH_SECRET=$(openssl rand -hex 32)
 ADMIN_TOKEN=$(get_env ADMIN_TOKEN);       [ -n "$ADMIN_TOKEN" ]    || ADMIN_TOKEN=$(openssl rand -hex 32)
 TURN_SECRET=$(get_env TURN_SECRET);       [ -n "$TURN_SECRET" ]    || TURN_SECRET=$(openssl rand -hex 32)
+# Origine de l'app : option > valeur déjà enregistrée > défaut. Vide = défaut (« * » pour tout accepter).
 APP_ORIGIN=${MISIDE_APP_ORIGIN:-$(get_env APP_ORIGIN)}
+[ -n "$APP_ORIGIN" ] || APP_ORIGIN=$DEFAULT_APP_ORIGIN
 LEGAL_LOG_PUBLIC_KEY=$(get_env LEGAL_LOG_PUBLIC_KEY)
 write_env() {
-  umask 077
-  cat > "$ENV_FILE" <<EOF
+  (
+    umask 077
+    cat > "$ENV_FILE.tmp" <<EOF
 # MiSide — configuration du relais (générée par install.sh). NE PAS PUBLIER.
 DOMAIN=$DOMAIN
 APP_ORIGIN=$APP_ORIGIN
@@ -129,45 +239,184 @@ ADMIN_TOKEN=$ADMIN_TOKEN
 TURN_SECRET=$TURN_SECRET
 LEGAL_LOG_PUBLIC_KEY=$LEGAL_LOG_PUBLIC_KEY
 RELAY_DATA_DIR=$BASE/data
-LEGAL_LOG_DIR=$BASE/legal
+LEGAL_LOG_DIR=$LEGAL_DIR
+COTURN_CONF=$COTURN_CONF
 SECRETS_SHOWN=$SECRETS_SHOWN
 EXTERNAL_IP=$PUBLIC_IP
 EOF
-  chmod 600 "$ENV_FILE"; chown root:root "$ENV_FILE"
+  )
+  chmod 600 "$ENV_FILE.tmp"; chown root:root "$ENV_FILE.tmp"; mv -f "$ENV_FILE.tmp" "$ENV_FILE"
+}
+# Secret du TURN dans un fichier root 600 monté en lecture seule (plus sur la ligne de commande de coturn).
+write_coturn_conf() {
+  install -d -m 700 -o root -g root "$(dirname "$COTURN_CONF")"
+  (
+    umask 077
+    printf '# MiSide — généré par install.sh. NE PAS PUBLIER.\nuse-auth-secret\nstatic-auth-secret=%s\n' "$TURN_SECRET" > "$COTURN_CONF.tmp"
+  )
+  chmod 600 "$COTURN_CONF.tmp"; chown root:root "$COTURN_CONF.tmp"; mv -f "$COTURN_CONF.tmp" "$COTURN_CONF"
 }
 write_env
+write_coturn_conf
+ok "secrets dans $ENV_FILE et $COTURN_CONF (lisibles par root seulement) — origine de l'app : $APP_ORIGIN"
 COMPOSE=(docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$BASE/server/deploy/docker-compose.yml")
 
 # ── 6. Construction + clé du journal légal ───────────────────────────────────
 say "Construction de l'image du relais (1 à 3 minutes)"
 "${COMPOSE[@]}" build --quiet relay
 ok "image prête"
+
+# Nombre de lignes du journal légal ; « ? » si on ne sait pas (traité comme « non vide »).
+legal_rows() {
+  if [ ! -e "$LEGAL_DIR/connection-log.db" ] && [ ! -e "$LEGAL_DIR/connection-log.db-wal" ]; then echo 0; return 0; fi
+  local n
+  n=$("${COMPOSE[@]}" run --rm --no-deps -T relay node --disable-warning=ExperimentalWarning -e '
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync("/legal/connection-log.db", { readOnly: true });
+    let n = 0;
+    try { n = db.prepare("SELECT COUNT(*) AS n FROM connection_log").get().n; }
+    catch (e) { if (!/no such table/.test(String(e))) throw e; }
+    console.log(String(n));' </dev/null 2>/dev/null | tail -n 1) || n="?"
+  case "$n" in ''|*[!0-9]*) n="?";; esac
+  echo "$n"
+}
 LEGAL_PRIVATE_KEY=""
-if [ -z "$LEGAL_LOG_PUBLIC_KEY" ] || [ "$SECRETS_SHOWN" != 1 ]; then
+NEED_LEGAL_KEY=0
+if [ "${MISIDE_LEGAL_REKEY:-0}" = 1 ]; then
+  NEED_LEGAL_KEY=1
+  warn "nouvelle clé du journal légal demandée (MISIDE_LEGAL_REKEY=1) : GARDEZ aussi l'ancienne clé privée, elle seule lit les lignes déjà écrites."
+elif [ -z "$LEGAL_LOG_PUBLIC_KEY" ]; then
+  # Pas de clé : les éventuelles lignes existantes sont en clair, une clé neuve ne les rend pas illisibles.
+  NEED_LEGAL_KEY=1
+elif [ "$SECRETS_SHOWN" != 1 ]; then
+  # Une installation précédente s'est interrompue avant d'afficher la clé privée.
+  # On ne la remplace QUE si le journal est vide (sinon les lignes écrites deviendraient orphelines en silence).
+  ROWS=$(legal_rows)
+  if [ "$ROWS" = 0 ]; then
+    NEED_LEGAL_KEY=1
+  else
+    warn "le journal légal contient déjà des lignes (${ROWS}) chiffrées pour la clé actuelle : elle n'est PAS régénérée."
+    warn "  Si vous n'avez jamais noté sa clé privée : relancez avec MISIDE_LEGAL_REKEY=1 (les lignes déjà écrites resteront illisibles)."
+  fi
+fi
+if [ "$NEED_LEGAL_KEY" = 1 ]; then
   KEYS=$("${COMPOSE[@]}" run --rm --no-deps -T relay node --import tsx scripts/legal-keygen.ts </dev/null)
   LEGAL_LOG_PUBLIC_KEY=$(echo "$KEYS" | awk '/PUBLIQUE/{getline; getline; print; exit}')
   LEGAL_PRIVATE_KEY=$(echo "$KEYS" | awk '/PRIVÉE/{getline; getline; print; exit}')
-  [ -n "$LEGAL_LOG_PUBLIC_KEY" ] || die "Génération de la clé du journal légal impossible."
+  [ -n "$LEGAL_LOG_PUBLIC_KEY" ] && [ -n "$LEGAL_PRIVATE_KEY" ] || die "Génération de la clé du journal légal impossible."
   write_env
   ok "journal légal chiffré (la clé privée sera affichée UNE fois à la fin)"
+else
+  ok "clé du journal légal inchangée"
 fi
 
-# ── 7. Pare-feu ──────────────────────────────────────────────────────────────
-say "Pare-feu"
-if command -v ufw >/dev/null 2>&1; then
-  ufw allow 22/tcp >/dev/null
-  # Ne jamais se couper l'accès SSH s'il écoute sur un autre port
-  for p in $(ss -tlnpH 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -u); do ufw allow "$p/tcp" >/dev/null; done
-  ufw allow 80/tcp >/dev/null
-  ufw allow 443/tcp >/dev/null
-  ufw allow 3478/udp >/dev/null
-  ufw allow 3478/tcp >/dev/null
-  ufw allow 5349/tcp >/dev/null
-  ufw allow 49152:65535/udp >/dev/null
-  ufw --force enable >/dev/null
-  ok "ufw : 22, 80, 443, 3478 (udp/tcp), 5349, 49152-65535/udp"
+# ── 7. Pare-feu, SSH, fail2ban ───────────────────────────────────────────────
+say "Pare-feu, SSH et fail2ban"
+# Tous les ports où sshd écoute (service classique, activation par socket, port personnalisé), + 22.
+ssh_ports() {
+  {
+    ss -tlnpH 2>/dev/null | awk '/sshd/ {n = split($4, a, ":"); print a[n]}'
+    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+    systemctl show -p Listen ssh.socket 2>/dev/null | grep -oE ':[0-9]+ \(Stream\)' | grep -oE '[0-9]+'
+    echo 22
+  } | grep -E '^[0-9]+$' | sort -un
+}
+SSH_PORTS=$(ssh_ports | tr '\n' ' ')
+# SSH D'ABORD, avant toute activation : on ne se coupe jamais l'accès.
+for p in $SSH_PORTS; do ufw allow "$p/tcp" >/dev/null; done
+ufw allow 80/tcp >/dev/null
+ufw allow 443/tcp >/dev/null
+ufw allow 3478/udp >/dev/null
+ufw allow 3478/tcp >/dev/null
+ufw allow 5349/tcp >/dev/null
+ufw allow 49152:65535/udp >/dev/null
+if ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
+  ufw reload >/dev/null
 else
-  warn "ufw absent : ports à ouvrir si un pare-feu filtre : 22, 80, 443, 3478 udp+tcp, 5349, 49152-65535 udp"
+  ufw --force enable >/dev/null
+fi
+ok "ufw actif : SSH (${SSH_PORTS% }), 80, 443, 3478 udp/tcp, 5349, 49152-65535/udp"
+
+# fail2ban : bannit 1 h une IP après 5 échecs SSH en 10 min (lecture du journal systemd).
+mkdir -p /etc/fail2ban/jail.d
+cat > /etc/fail2ban/jail.d/miside-sshd.local <<EOF
+# MiSide (install.sh)
+[sshd]
+enabled  = true
+backend  = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session
+port     = $(echo "$SSH_PORTS" | xargs | tr ' ' ',')
+maxretry = 5
+findtime = 10m
+bantime  = 1h
+EOF
+chmod 644 /etc/fail2ban/jail.d/miside-sshd.local
+if fail2ban-client -t >/dev/null 2>&1; then
+  systemctl enable fail2ban >/dev/null 2>&1 || true
+  systemctl restart fail2ban >/dev/null 2>&1 && ok "fail2ban actif (jail sshd)" || warn "fail2ban ne démarre pas (voir : journalctl -u fail2ban)"
+else
+  rm -f /etc/fail2ban/jail.d/miside-sshd.local
+  warn "configuration fail2ban refusée par « fail2ban-client -t » : jail MiSide non installée"
+fi
+
+# SSH : clés uniquement — SEULEMENT si une clé utilisable existe pour l'utilisateur sudo ou root,
+# sinon on ne touche à rien (ne jamais enfermer le propriétaire dehors).
+SSHD_DROPIN=/etc/ssh/sshd_config.d/00-miside-hardening.conf
+usable_keys() {
+  # Lignes de clé non vides, hors clés bridées par command="…" (ex. « Please login as the user debian »).
+  # (awk seul, sans tube : pas de faux négatif dû à SIGPIPE sous « set -o pipefail »)
+  [ -f "$1" ] && awk '!/^[[:space:]]*(#|$)/ && !/command="/ { f = 1 } END { exit !f }' "$1"
+}
+KEY_USER=""
+for u in "${SUDO_USER:-}" root; do
+  [ -n "$u" ] || continue
+  h=$(getent passwd "$u" | cut -d: -f6 || true)
+  [ -n "$h" ] || continue
+  for f in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+    if usable_keys "$f"; then KEY_USER=$u; break 2; fi
+  done
+done
+reload_sshd() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; }
+if [ "${MISIDE_SSH_HARDEN:-1}" = 0 ]; then
+  warn "SSH : non modifié (MISIDE_SSH_HARDEN=0)"
+elif ! command -v sshd >/dev/null 2>&1 || [ ! -d /etc/ssh/sshd_config.d ] || ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+  warn "SSH : sshd absent ou sans dossier sshd_config.d inclus — non modifié"
+elif [ -z "$KEY_USER" ]; then
+  warn "SSH : aucune clé SSH trouvée pour ${SUDO_USER:-root} ni root — connexion par mot de passe LAISSÉE active."
+  warn "  Ajoutez votre clé (ssh-copy-id) puis relancez ce script pour passer en « clés uniquement »."
+  if [ -f "$SSHD_DROPIN" ]; then
+    rm -f "$SSHD_DROPIN"
+    mkdir -p /run/sshd
+    sshd -t 2>/dev/null && reload_sshd
+    warn "  (ancien réglage « clés uniquement » retiré : plus aucune clé utilisable)"
+  fi
+else
+  MAXAUTH=${MISIDE_SSH_MAXAUTHTRIES:-3}
+  case "$MAXAUTH" in ''|*[!0-9]*) MAXAUTH=3;; esac
+  NEW_DROPIN=$(printf '%s\n' \
+    "# MiSide (install.sh) — clés SSH uniquement. Lu AVANT les autres fichiers : ces valeurs l'emportent." \
+    "PasswordAuthentication no" \
+    "KbdInteractiveAuthentication no" \
+    "PermitRootLogin prohibit-password" \
+    "MaxAuthTries $MAXAUTH")
+  if [ -f "$SSHD_DROPIN" ] && [ "$(cat "$SSHD_DROPIN")" = "$NEW_DROPIN" ]; then
+    ok "SSH : clés uniquement (déjà en place)"
+  else
+    OLD_DROPIN=""
+    [ -f "$SSHD_DROPIN" ] && OLD_DROPIN=$(cat "$SSHD_DROPIN")
+    printf '%s\n' "$NEW_DROPIN" > "$SSHD_DROPIN"
+    chmod 644 "$SSHD_DROPIN"
+    mkdir -p /run/sshd
+    if sshd -t 2>/dev/null; then
+      reload_sshd
+      ok "SSH : clés uniquement, root par clé seulement, ${MAXAUTH} essais (clé trouvée pour « $KEY_USER »)"
+      warn "  Avant de fermer cette session, vérifiez dans un AUTRE terminal que « ssh ${KEY_USER}@$PUBLIC_IP » fonctionne."
+      warn "  (Beaucoup de clés dans votre agent ? « ssh -o IdentitiesOnly=yes -i ~/.ssh/ma_cle … ».)"
+    else
+      if [ -n "$OLD_DROPIN" ]; then printf '%s\n' "$OLD_DROPIN" > "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+      warn "SSH : « sshd -t » refuse la configuration — rien n'a été changé"
+    fi
+  fi
 fi
 
 # ── 8. Démarrage + certificat HTTPS ──────────────────────────────────────────
@@ -185,9 +434,9 @@ if ! wait_https "$DOMAIN"; then
     warn "certificat impossible pour $DOMAIN : bascule sur $SSLIP"
     DOMAIN=$SSLIP; write_env
     "${COMPOSE[@]}" up -d --force-recreate
-    wait_https "$DOMAIN" || die "HTTPS ne répond pas sur $DOMAIN. Vérifiez que les ports 80/443 sont ouverts (pare-feu OVH « Network Firewall » compris), puis relancez ce script."
+    wait_https "$DOMAIN" || die "HTTPS ne répond pas sur $DOMAIN. Vérifiez que les ports 80/443 sont ouverts (pare-feu OVH « Network Firewall » compris, et « sudo ufw status »), puis relancez ce script."
   else
-    die "HTTPS ne répond pas sur $DOMAIN. Vérifiez le DNS et les ports 80/443, puis relancez ce script."
+    die "HTTPS ne répond pas sur $DOMAIN. Vérifiez le DNS et les ports 80/443 (« sudo ufw status »), puis relancez ce script."
   fi
 fi
 # Le TURN lit le certificat au démarrage : on le redémarre maintenant qu'il existe.
@@ -195,12 +444,51 @@ fi
 ok "https://$DOMAIN/health répond"
 
 # ── 9. Tâches automatiques + outil de modération ─────────────────────────────
-cat > /etc/cron.weekly/miside-coturn <<EOF
+# Mise à jour hebdomadaire des images (Caddy, coturn, base Node du relais) + rechargement du
+# certificat TLS dans le TURN + ménage des copies de sécurité du journal légal après migration.
+rm -f /etc/cron.weekly/miside-coturn
+cat > /usr/local/sbin/miside-update <<EOF
 #!/bin/sh
-# Recharge le certificat TLS renouvelé par Caddy dans le TURN.
-docker compose -p $PROJECT --env-file $ENV_FILE -f $BASE/server/deploy/docker-compose.yml restart coturn >/dev/null 2>&1
+# MiSide (install.sh) — mise à jour hebdomadaire des conteneurs.
+C="docker compose -p $PROJECT --env-file $ENV_FILE -f $BASE/server/deploy/docker-compose.yml"
+\$C pull --quiet caddy coturn || true
+\$C build --pull --quiet relay || true
+\$C up -d --remove-orphans
+\$C restart coturn >/dev/null 2>&1 || true
+docker image prune -f >/dev/null 2>&1 || true
+if mountpoint -q $LEGAL_DIR; then
+  find $BASE -maxdepth 1 -name 'legal.pre-loop-*' -mtime +30 -exec rm -rf {} +
+fi
 EOF
-chmod 755 /etc/cron.weekly/miside-coturn
+chmod 750 /usr/local/sbin/miside-update
+cat > /etc/systemd/system/miside-update.service <<'EOF'
+[Unit]
+Description=MiSide : mise à jour des conteneurs (docker compose pull && up -d)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/miside-update
+EOF
+cat > /etc/systemd/system/miside-update.timer <<'EOF'
+[Unit]
+Description=MiSide : mise à jour hebdomadaire des conteneurs
+
+[Timer]
+OnCalendar=Mon *-*-* 05:15:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+chmod 644 /etc/systemd/system/miside-update.service /etc/systemd/system/miside-update.timer
+systemctl daemon-reload
+systemctl enable --now miside-update.timer >/dev/null 2>&1 || warn "minuterie miside-update non activée"
+ok "mise à jour automatique des conteneurs chaque lundi vers 05:15 (miside-update.timer)"
+
 cat > /usr/local/bin/miside-mod <<EOF
 #!/bin/sh
 # Modération : miside-mod list | show <réf> | ban <réf> [jours] | bans | unban ip <valeur> | stats
@@ -210,12 +498,14 @@ chmod 750 /usr/local/bin/miside-mod
 ok "commande « sudo miside-mod list » disponible"
 
 # Test de bout en bout
-if "${COMPOSE[@]}" exec -T relay node --import tsx scripts/smoke.ts "wss://$DOMAIN/ws" >/tmp/miside-smoke.log 2>&1; then
+SMOKE_LOG=$(mktemp /tmp/miside-smoke.XXXXXX)
+if "${COMPOSE[@]}" exec -T relay node --import tsx scripts/smoke.ts "wss://$DOMAIN/ws" >"$SMOKE_LOG" 2>&1; then
   ok "test de bout en bout réussi"
-  REF=$(grep -o 'réf. [0-9a-f]*' /tmp/miside-smoke.log | awk '{print $2}')
+  REF=$(grep -o 'réf. [0-9a-f]*' "$SMOKE_LOG" | awk '{print $2}' || true)
   [ -n "$REF" ] && /usr/local/bin/miside-mod resolve "$REF" "test d'installation" >/dev/null 2>&1 || true
+  rm -f "$SMOKE_LOG"
 else
-  warn "test de bout en bout en échec (voir /tmp/miside-smoke.log)"
+  warn "test de bout en bout en échec (voir $SMOKE_LOG)"
 fi
 
 # ── 10. Résumé ───────────────────────────────────────────────────────────────

@@ -23,6 +23,13 @@ export class Buckets {
     return true;
   }
 
+  /** Reste-t-il `cost` jetons, SANS en consommer (seau inconnu = plein). */
+  peek(key: string, now: number, cost = 1): boolean {
+    const b = this.map.get(key);
+    if (!b) return this.burst >= cost;
+    return Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.ratePerSec) >= cost;
+  }
+
   delete(key: string): void {
     this.map.delete(key);
   }

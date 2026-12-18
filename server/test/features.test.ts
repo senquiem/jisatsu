@@ -16,9 +16,9 @@ describe('file hors ligne (store-and-forward)', () => {
     const a = await connect(srv);
     const bKey = await newKey();
     a.send({ t: 'send', to: bKey.id, env: env(1), store: true, ref: 'q1' });
-    assert.equal((await a.type('ack')).status, 'queued');
+    assert.equal((await a.type('ack')).status, 'accepted');
     a.send({ t: 'send', to: bKey.id, env: env(2), store: true, ref: 'q2' });
-    assert.equal((await a.type('ack')).status, 'queued');
+    assert.equal((await a.type('ack')).status, 'accepted');
 
     const b = await connect(srv, 'main', bKey);
     const m1 = await b.type('msg');
@@ -56,10 +56,11 @@ describe('file hors ligne (store-and-forward)', () => {
     const k = await newKey();
     for (let i = 0; i < 3; i++) {
       a.send({ t: 'send', to: k.id, env: env(i), store: true, ref: `r${i}` });
-      assert.equal((await a.type('ack')).status, 'queued');
+      assert.equal((await a.type('ack')).status, 'accepted');
     }
+    // File pleine : jeté EN SILENCE (même accusé), pour ne rien révéler du destinataire.
     a.send({ t: 'send', to: k.id, env: env(4), store: true, ref: 'full' });
-    assert.equal((await a.type('err')).code, 'recipient-full');
+    assert.deepEqual(await a.type('ack'), { t: 'ack', ref: 'full', status: 'accepted' });
     clock += 31 * 24 * 3600 * 1000; // 31 jours plus tard
     await srv.relay.maintenance();
     const b = await connect(srv, 'main', k);

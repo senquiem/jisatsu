@@ -67,7 +67,7 @@ try {
   const idB = await idFromPub(new Uint8Array(await crypto.subtle.exportKey('raw', kB.publicKey)));
   m1.send({ t: 'send', to: idB, env: { v: 2, p: 'hors-ligne', s: '', k: '' }, store: true, ref: 'q' });
   const ack = await m1.next('ack');
-  if (ack.status !== 'queued') throw new Error(`file hors ligne : ${ack.status}`);
+  if (ack.status !== 'accepted' && ack.status !== 'queued') throw new Error(`file hors ligne : ${ack.status}`);
   const m2 = await client('main', kB);
   const q = await m2.next('msg');
   m2.send({ t: 'got', qids: [q.qid] });

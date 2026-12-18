@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createAdminHandler } from '../core/admin';
 import { SqlLegalStore } from '../core/legal';
+import { originAllowed, parseOrigins } from '../core/origin';
 import { DEFAULT_LIMITS, type Limits } from '../core/protocol';
 import { Relay, type Conn } from '../core/relay';
 import { SqlRelayStore } from '../core/store';
@@ -51,10 +52,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     relayHost: env.RELAY_HOST || null,
     trustProxy: env.TRUST_PROXY === '1',
     requireTls: env.REQUIRE_TLS !== '0',
-    allowedOrigins: (env.ALLOWED_ORIGINS ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    allowedOrigins: parseOrigins(env.ALLOWED_ORIGINS),
     legalPublicKey: env.LEGAL_LOG_PUBLIC_KEY || null,
     turn: env.TURN_SECRET && turnUrls.length ? coturnProvider({ secret: env.TURN_SECRET, urls: turnUrls, ttlSec: Number(env.TURN_TTL ?? 600) }) : null,
   };
@@ -110,8 +108,7 @@ export async function startServer(cfg: ServerConfig): Promise<RunningServer> {
     const path = (req.url ?? '').split('?')[0];
     if (path !== '/ws' && path !== '/') return reject(404);
     if (cfg.requireTls && cfg.trustProxy && req.headers['x-forwarded-proto'] !== 'https') return reject(426);
-    const origin = String(req.headers.origin ?? '');
-    if (cfg.allowedOrigins.length && !cfg.allowedOrigins.includes(origin)) return reject(403);
+    if (!originAllowed(cfg.allowedOrigins, req.headers.origin)) return reject(403);
     wss.handleUpgrade(req, socket, head, (ws) => void attach(ws, req));
   });
 

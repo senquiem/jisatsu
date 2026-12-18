@@ -27,7 +27,7 @@ Il y a deux façons de l'installer. **Vous avez déjà un VPS OVH : prenez l'opt
    - soit depuis votre ordinateur, avec `ssh ubuntu@vps-1d7c061a.vps.ovh.net` (ou `debian@…`).
 3. Connectez-vous avec l'identifiant et le mot de passe reçus par e-mail d'OVH.
 
-Si le système n'est pas Ubuntu 22.04/24.04 ou Debian 11/12, réinstallez-le depuis le manager OVH (**« Réinstaller mon VPS »** → Ubuntu 24.04).
+Si le système n'est pas Ubuntu 22.04/24.04 ou Debian 11/12/13, réinstallez-le depuis le manager OVH (**« Réinstaller mon VPS »** → Ubuntu 24.04).
 
 ### Étape 2 : coller UNE commande
 
@@ -37,14 +37,18 @@ curl -fsSL https://raw.githubusercontent.com/senquiem/jisatsu/main/server/instal
 
 Patientez 3 à 5 minutes. Le script fait tout tout seul :
 
-- il installe Docker et les mises à jour de sécurité automatiques ;
+- il installe Docker et les mises à jour de sécurité automatiques (redémarrage automatique à 04:30 si une mise à jour l'exige) ;
 - il génère les mots de passe secrets **sur le serveur** (ils ne sont jamais envoyés ailleurs) ;
+- il range le journal légal sur un petit disque dédié de 2 Go (il ne peut pas remplir le serveur) ;
 - il obtient le certificat HTTPS ;
-- il ouvre le pare-feu ;
-- il démarre le relais et le TURN ;
+- il active le pare-feu `ufw` (SSH d'abord, puis 80, 443, 3478, 5349, 49152-65535/udp) et `fail2ban` pour SSH ;
+- si votre compte a une clé SSH, il désactive la connexion SSH par mot de passe (sinon il vous prévient et n'y touche pas) ;
+- il démarre le relais et le TURN, et programme leur mise à jour chaque lundi matin ;
 - il teste le tout.
 
-> Vous pouvez relancer la même commande sans risque : c'est ainsi qu'on fait les **mises à jour**.
+> Vous pouvez relancer la même commande sans risque : c'est ainsi qu'on fait les **mises à jour**. Les secrets et la clé du journal légal ne sont jamais régénérés ni réaffichés.
+> Par défaut, le relais n'accepte que l'app `https://senquiem.github.io` (et l'app Android, qui charge ce même site). Autre adresse : `MISIDE_APP_ORIGIN=https://autre.site` devant `bash` ; `MISIDE_APP_ORIGIN='*'` pour tout accepter.
+> Après le passage en « clés SSH uniquement », vérifiez dans un **autre** terminal que vous pouvez toujours vous connecter avant de fermer la session en cours.
 > Si le pare-feu réseau d'OVH (« Network Firewall ») est activé dans le manager, ouvrez-y aussi les ports 80, 443, 3478, 5349 et 49152-65535 (UDP).
 
 ### Étape 3 : noter ce que le script affiche à la fin

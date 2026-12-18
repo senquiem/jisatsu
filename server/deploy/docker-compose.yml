@@ -10,11 +10,14 @@ services:
       IP_HASH_SECRET: ${IP_HASH_SECRET:?IP_HASH_SECRET manquant}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN manquant}
       RELAY_HOST: ${DOMAIN:?DOMAIN manquant}
-      ALLOWED_ORIGINS: ${APP_ORIGIN:-}
+      # Origine(s) de l'app (vide ou « * » = toutes). L'app Android (Capacitor) charge le même site : même origine.
+      ALLOWED_ORIGINS: ${APP_ORIGIN:-https://senquiem.github.io}
       LEGAL_LOG_PUBLIC_KEY: ${LEGAL_LOG_PUBLIC_KEY:-}
       TURN_SECRET: ${TURN_SECRET:?TURN_SECRET manquant}
       TURN_URLS: turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
       TURN_TTL: "600"
+      # Le ramasse-miettes travaille avant que mem_limit ne tue le processus.
+      NODE_OPTIONS: --max-old-space-size=384
     volumes:
       # Chemin (ex. /opt/miside/data) = dossier de l'hôte ; sinon volume Docker nommé.
       - ${RELAY_DATA_DIR:-relay_data}:/data     # file hors ligne chiffrée, signalements, bannissements
@@ -23,6 +26,8 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 128
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
 
   caddy:
@@ -43,16 +48,28 @@ services:
     restart: unless-stopped
     network_mode: host          # nécessaire pour la plage de ports UDP du relais média
     user: "0:0"                 # lit le certificat de Caddy au démarrage, puis abandonne ses droits (--proc-user)
+    # Root SANS capacités : seules celles qu'il faut pour descendre vers nobody:nogroup.
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 256
     volumes:
       - caddy_data:/caddy:ro
+      # Secret partagé (static-auth-secret) : fichier root 600 généré par install.sh, JAMAIS sur la ligne
+      # de commande (visible de tout utilisateur via ps / /proc/<pid>/cmdline).
+      - ${COTURN_CONF:?COTURN_CONF manquant (fichier turnserver.conf généré par install.sh)}:/etc/coturn/turnserver.conf:ro
     command:
-      - -n
-      - --log-file=stdout
+      - -c
+      - /etc/coturn/turnserver.conf
+      # Aucun journal (les journaux de coturn contiennent les IP des pairs de chaque session).
+      # Pour déboguer ponctuellement : remplacer les 3 lignes suivantes par --log-file=stdout.
+      - --no-stdout-log
+      - --log-file=/dev/null
       - --simple-log
       - --no-cli
       - --fingerprint
       - --use-auth-secret
-      - --static-auth-secret=${TURN_SECRET}
       - --realm=${DOMAIN}
       - --listening-port=3478
       - --tls-listening-port=5349
@@ -64,20 +81,30 @@ services:
       - --no-tlsv1
       - --no-tlsv1_1
       - --no-multicast-peers
+      - --no-tcp-relay           # pas d'allocations TCP (RFC 6062) : WebRTC n'en a pas besoin
       - --no-software-attribute
       - --stale-nonce=600
+      # Allocations simultanées : par identifiant (un appel en utilise 3 à 6) / au total.
+      # Le relais limite déjà la délivrance d'identifiants (10/min par connexion, 30/10 min par IP).
       - --user-quota=12
-      - --total-quota=1200
+      - --total-quota=4000
       - --max-bps=1500000
-      # Interdit de relayer vers le réseau interne du serveur (anti-SSRF)
+      # Interdit de relayer vers le serveur lui-même et vers les réseaux non publics (anti-SSRF)
+      - --denied-peer-ip=${EXTERNAL_IP}
       - --denied-peer-ip=0.0.0.0-0.255.255.255
       - --denied-peer-ip=10.0.0.0-10.255.255.255
       - --denied-peer-ip=100.64.0.0-100.127.255.255
       - --denied-peer-ip=127.0.0.0-127.255.255.255
       - --denied-peer-ip=169.254.0.0-169.254.255.255
       - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
       - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=240.0.0.0-255.255.255.255
+      - "--denied-peer-ip=::"
       - --denied-peer-ip=::1
+      - --denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
       - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
       - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
       - --proc-user=nobody

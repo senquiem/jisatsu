@@ -10,6 +10,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createAdminHandler } from '../core/admin';
 import { SqlLegalStore, type LegalEvent, type LegalRow } from '../core/legal';
+import { originAllowed, parseOrigins } from '../core/origin';
 import { Relay, type Conn, type ConnState } from '../core/relay';
 import { SqlRelayStore, type SqlDriver, type SqlValue } from '../core/store';
 import { cloudflareTurnProvider, coturnProvider, type TurnProvider } from '../core/turn';
@@ -57,11 +58,7 @@ export default {
     if (url.pathname === '/health') return new Response('ok');
     if (url.pathname === '/ws') {
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('WebSocket attendue', { status: 426 });
-      const allowed = (env.ALLOWED_ORIGINS ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (allowed.length && !allowed.includes(req.headers.get('origin') ?? '')) return new Response('Origine refusée', { status: 403 });
+      if (!originAllowed(parseOrigins(env.ALLOWED_ORIGINS), req.headers.get('origin') ?? undefined)) return new Response('Origine refusée', { status: 403 });
       return hubStub(env).fetch(req);
     }
     if (url.pathname.startsWith('/admin/')) return hubStub(env).fetch(req);

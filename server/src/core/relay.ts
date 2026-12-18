@@ -39,6 +39,12 @@ export interface ConnState {
   search: { mode: Mode; textOnly: boolean } | null;
   tokens: string[];
   lastQid: number;
+  /**
+   * Ouverture inscrite au journal légal ? Seulement APRÈS les contrôles (débit, nombre, bannissement) :
+   * une connexion refusée d'emblée n'écrit rien — sinon un flood remplirait un journal non effaçable.
+   * La fermeture n'est journalisée que si l'ouverture l'a été.
+   */
+  logged: boolean;
 }
 
 export interface Conn {
@@ -89,6 +95,20 @@ export class Relay {
   /** id → empreinte d'IP, RAM seulement, 24 h : permet de bannir l'IP d'un id signalé. */
   private readonly recentIp = new Map<string, { ipHash: string; ts: number }>();
   private readonly senderDaily = new Map<string, { day: number; n: number }>();
+  /** Dépôts hors ligne par IP et par jour (RAM) : la rotation de clés ne contourne pas le quota. */
+  private readonly ipDaily = new Map<string, { day: number; n: number; bytes: number }>();
+  /** Occupation totale de la file hors ligne, relue en base au plus toutes les minutes. */
+  private queueBytes: number | null = null;
+  private queueBytesAt = 0;
+  private queueDropped = 0;
+  /**
+   * Mises en relation récentes, par empreinte d'IP (RAM, ~5 min après la fin) : permet d'exclure un inconnu
+   * même depuis une nouvelle connexion (le client change de clé éphémère à chaque recherche).
+   */
+  private readonly recentMatches = new Map<string, Array<{ peer: string; peerIp: string; ts: number }>>();
+  /** Exclusions de mise en relation (empreinte d'IP → empreinte d'IP → fin), copie RAM de la table `avoid`. */
+  private readonly avoidCache = new Map<string, Map<string, number>>();
+  private avoidLoaded: Promise<void> | null = null;
   private readonly chains = new WeakMap<Conn, Promise<void>>();
   private readonly strikes = new WeakMap<Conn, number>();
 
@@ -98,9 +118,11 @@ export class Relay {
   private readonly ipMsgRate: Buckets;
   private readonly searchRate: Buckets;
   private readonly turnRate: Buckets;
+  private readonly turnIpRate: Buckets;
   private readonly presenceRate: Buckets;
   private readonly reportRate: Buckets;
   private readonly reportIpRate: Buckets;
+  private readonly avoidRate: Buckets;
   private lastSweep = 0;
 
   constructor(opts: RelayOptions) {
@@ -120,9 +142,11 @@ export class Relay {
     this.ipMsgRate = new Buckets(L.ipMsgRatePerSec, L.ipMsgBurst);
     this.searchRate = new Buckets(L.searchRatePerSec, L.searchRatePerSec * 3);
     this.turnRate = new Buckets(L.turnPerMinute / 60, L.turnPerMinute);
+    this.turnIpRate = new Buckets(L.turnPerIpPer10Min / 600, L.turnPerIpPer10Min);
     this.presenceRate = new Buckets(L.presencePerMinute / 60, L.presencePerMinute);
     this.reportRate = new Buckets(L.reportsPer10Min / 600, L.reportsPer10Min);
     this.reportIpRate = new Buckets(L.reportsPerIpPerDay / 86400, L.reportsPerIpPerDay);
+    this.avoidRate = new Buckets(L.avoidPer10Min / 600, L.avoidPer10Min);
   }
 
   /* ── cycle de vie ──────────────────────────────────────────────────────── */
@@ -146,20 +170,27 @@ export class Relay {
       search: null,
       tokens: [],
       lastQid: 0,
+      logged: false,
     };
   }
 
-  /** Nouvelle connexion : journal légal, limites par IP, bannissement d'IP, puis défi. */
+  /** Nouvelle connexion : limites par IP, bannissement d'IP, PUIS journal légal, puis défi. */
   async open(conn: Conn): Promise<void> {
     const s = conn.state;
     const now = this.now();
     this.sweep(now);
-    await this.legalAppend({ ts: now, ev: 'open', connId: s.connId, ip: s.ip, port: s.port });
     this.conns.add(conn);
     this.perIp.set(s.ipKey, (this.perIp.get(s.ipKey) ?? 0) + 1);
+    // Refus d'emblée (rien n'est écrit au journal légal pour ces connexions).
     if (!this.connRate.take(s.ipKey, now)) return this.kill(conn, CLOSE.rate, 'rate');
     if ((this.perIp.get(s.ipKey) ?? 0) > this.limits.maxConnsPerIp) return this.kill(conn, CLOSE.tooMany, 'too-many');
+    if (!this.authFail.peek(s.ipKey, now)) return this.kill(conn, CLOSE.rate, 'auth-failures');
     if (await this.store.isBanned(null, s.ipHash, now)) return this.kill(conn, CLOSE.banned, 'banned');
+    if (!this.conns.has(conn)) return; // fermée pendant la vérification
+    // Marqué AVANT l'écriture : si la socket se ferme pendant l'écriture, closed() journalise la fin.
+    s.logged = true;
+    await this.legalAppend({ ts: now, ev: 'open', connId: s.connId, ip: s.ip, port: s.port });
+    if (!this.conns.has(conn)) return;
     this.send(conn, { t: 'challenge', v: PROTOCOL_VERSION, nonce: s.nonce });
     conn.persist?.();
   }
@@ -170,6 +201,8 @@ export class Relay {
    */
   restore(conn: Conn): void {
     if (this.conns.has(conn)) return;
+    // État sérialisé avant l'ajout de `logged` : l'ouverture avait toujours été journalisée.
+    if ((conn.state as Partial<ConnState>).logged === undefined) conn.state.logged = true;
     this.conns.add(conn);
     this.perIp.set(conn.state.ipKey, (this.perIp.get(conn.state.ipKey) ?? 0) + 1);
     conn.state.search = null;
@@ -197,12 +230,13 @@ export class Relay {
     else this.perIp.set(s.ipKey, n);
     this.unqueue(conn);
     this.setTokens(conn, []);
+    if (s.kind === 'eph') this.touchMatches(s, this.now());
     if (s.id) {
       const set = this.byId.get(s.id);
       set?.delete(conn);
       if (set && !set.size) this.byId.delete(s.id);
     }
-    await this.legalAppend({ ts: this.now(), ev: 'close', connId: s.connId, ip: s.ip, port: s.port, subject: s.id ?? undefined, kind: s.kind ?? undefined });
+    if (s.logged) await this.legalAppend({ ts: this.now(), ev: 'close', connId: s.connId, ip: s.ip, port: s.port, subject: s.id ?? undefined, kind: s.kind ?? undefined });
   }
 
   /** Coupe toutes les connexions d'un id et/ou d'une empreinte d'IP (bannissement). */
@@ -224,10 +258,10 @@ export class Relay {
     this.sweep(now, true);
   }
 
-  stats(): { connections: number; ids: number; searching: number; presenceTokens: number } {
+  stats(): { connections: number; ids: number; searching: number; presenceTokens: number; queueDropped: number } {
     let searching = 0;
     for (const q of this.queues.values()) searching += q.length;
-    return { connections: this.conns.size, ids: this.byId.size, searching, presenceTokens: this.tokens.size };
+    return { connections: this.conns.size, ids: this.byId.size, searching, presenceTokens: this.tokens.size, queueDropped: this.queueDropped };
   }
 
   /** Nettoyage : connexions jamais authentifiées, mémoires temporaires. */
@@ -238,7 +272,20 @@ export class Relay {
     for (const [id, r] of this.recentIp) if (now - r.ts > this.limits.recentIpTtlMs) this.recentIp.delete(id);
     const day = Math.floor(now / 86_400_000);
     for (const [id, d] of this.senderDaily) if (d.day !== day) this.senderDaily.delete(id);
-    if (force) for (const b of [this.connRate, this.authFail, this.msgRate, this.ipMsgRate, this.searchRate, this.turnRate, this.presenceRate, this.reportRate, this.reportIpRate]) b.sweep(now);
+    for (const [k, d] of this.ipDaily) if (d.day !== day) this.ipDaily.delete(k);
+    for (const [k, list] of this.recentMatches) {
+      const keep = list.filter((e) => now - e.ts <= this.limits.avoidWindowMs);
+      if (keep.length) this.recentMatches.set(k, keep);
+      else this.recentMatches.delete(k);
+    }
+    if (force) {
+      for (const b of [this.connRate, this.authFail, this.msgRate, this.ipMsgRate, this.searchRate, this.turnRate, this.turnIpRate, this.presenceRate, this.reportRate, this.reportIpRate, this.avoidRate]) b.sweep(now);
+      for (const [a, m] of this.avoidCache) {
+        for (const [b, until] of m) if (until <= now) m.delete(b);
+        if (!m.size) this.avoidCache.delete(a);
+      }
+      this.queueBytes = null; // relu au prochain dépôt
+    }
   }
 
   /* ── traitement des trames ─────────────────────────────────────────────── */
@@ -260,7 +307,7 @@ export class Relay {
     if (!m || typeof m !== 'object' || typeof m.t !== 'string') return this.kill(conn, CLOSE.badFrame, 'bad-frame');
 
     if (!s.authed) {
-      if (m.t !== 'auth') return this.kill(conn, CLOSE.authFailed, 'auth-required');
+      if (m.t !== 'auth') return this.authFailed(conn, now, 'auth-required');
       return this.auth(conn, m, now);
     }
     switch (m.t) {
@@ -278,6 +325,8 @@ export class Relay {
         return this.turnCreds(conn, now);
       case 'report':
         return this.report(conn, m, now);
+      case 'avoid':
+        return this.avoid(conn, m, now);
       case 'got':
         return this.got(conn, m, now);
       case 'ping':
@@ -290,6 +339,7 @@ export class Relay {
   private async auth(conn: Conn, m: Frame, now: number): Promise<void> {
     const s = conn.state;
     const kind = m.kind as ConnKind;
+    if (!s.logged) return this.kill(conn, CLOSE.authFailed, 'auth-failed'); // défi jamais envoyé
     if (!CONN_KINDS.includes(kind) || typeof m.pub !== 'string' || typeof m.sig !== 'string' || !s.nonce) return this.authFailed(conn, now);
     const nonce = s.nonce;
     s.nonce = ''; // usage unique
@@ -312,9 +362,10 @@ export class Relay {
     if (kind === 'main') await this.deliverQueued(conn, now);
   }
 
-  private authFailed(conn: Conn, now: number): void {
+  /** Échec d'authentification : compté par IP ; au-delà de la rafale, open() refuse les nouvelles connexions. */
+  private authFailed(conn: Conn, now: number, reason = 'auth-failed'): void {
     this.authFail.take(conn.state.ipKey, now);
-    this.kill(conn, CLOSE.authFailed, 'auth-failed');
+    this.kill(conn, CLOSE.authFailed, reason);
   }
 
   private index(conn: Conn): void {
@@ -324,7 +375,14 @@ export class Relay {
     set.add(conn);
   }
 
-  /** Routage 1:1 d'une enveloppe opaque. */
+  /**
+   * Routage 1:1 d'une enveloppe opaque.
+   *
+   * L'accusé est TOUJOURS {status:'accepted'}, que le destinataire soit en ligne, hors ligne, que
+   * l'enveloppe ait été mise en file ou jetée (file pleine, quota) : sinon n'importe qui connaissant
+   * un id saurait en temps réel s'il est connecté (contournement des jetons de présence aveugles).
+   * Les seules erreurs renvoyées portent sur la trame de l'expéditeur lui-même (forme, taille, droits).
+   */
   private async route(conn: Conn, m: Frame, now: number): Promise<void> {
     const s = conn.state;
     const ref = typeof m.ref === 'string' && REF_RULE.test(m.ref) ? m.ref : undefined;
@@ -334,33 +392,56 @@ export class Relay {
     if (!m.env || typeof m.env !== 'object') return this.err(conn, 'bad-envelope', ref);
     const env = JSON.stringify(m.env);
     if (env.length > this.limits.maxEnvelopeBytes) return this.err(conn, 'too-large', ref);
-    // Une connexion éphémère ne parle qu'à ses pairs attribués.
+    // Plafond des enveloppes à stocker : vérifié avant de savoir si le destinataire est là (pas d'oracle).
+    const wantStore = m.store === true && s.kind === 'main';
+    if (wantStore && env.length > this.limits.storedEnvelopeMaxBytes) return this.err(conn, 'too-large', ref);
+    // Une connexion éphémère ne parle qu'à ses pairs attribués (état propre à l'expéditeur : pas d'oracle).
     if (s.kind === 'eph' && !s.peers.includes(to)) return this.err(conn, 'forbidden', ref);
+    const accepted = () => this.send(conn, { t: 'ack', ref, status: 'accepted' });
     const targets = [...(this.byId.get(to) ?? [])].filter((c) => c.state.kind !== 'presence');
+    // Éphémère en ligne qui n'a pas été apparié avec l'expéditeur : jeté en silence.
     if (targets.some((c) => c.state.kind === 'eph') && !(s.kind === 'eph' && targets.every((c) => c.state.peers.includes(s.id as string)))) {
-      return this.err(conn, 'forbidden', ref);
+      return accepted();
     }
     if (targets.length) {
       const frame = `{"t":"msg","from":"${s.id}","env":${env}}`;
       for (const c of targets) this.sendRaw(c, frame);
-      return this.send(conn, { t: 'ack', ref, status: 'delivered' });
+      return accepted();
     }
-    if (m.store === true && s.kind === 'main') {
-      const day = Math.floor(now / 86_400_000);
-      const d = this.senderDaily.get(s.id as string);
-      const count = d && d.day === day ? d.n : 0;
-      if (count >= this.limits.queueMaxPerSenderPerDay) return this.err(conn, 'quota', ref);
-      const r = await this.store.queuePut(to, s.id as string, env, now, now + this.limits.queueTtlMs, {
-        maxCount: this.limits.queueMaxPerRecipient,
-        maxBytes: this.limits.queueMaxBytesPerRecipient,
-      });
-      if (r === 'full') return this.err(conn, 'recipient-full', ref);
-      this.senderDaily.set(s.id as string, { day, n: count + 1 });
-      // Le destinataire s'est peut-être connecté pendant l'écriture.
-      for (const c of this.byId.get(to) ?? []) if (c.state.kind === 'main') await this.deliverQueued(c, now);
-      return this.send(conn, { t: 'ack', ref, status: 'queued' });
+    if (wantStore) {
+      if (await this.enqueue(s, to, env, now)) {
+        // Le destinataire s'est peut-être connecté pendant l'écriture.
+        for (const c of this.byId.get(to) ?? []) if (c.state.kind === 'main') await this.deliverQueued(c, now);
+      } else this.queueDropped++;
     }
-    return this.send(conn, { t: 'ack', ref, status: 'offline' });
+    return accepted();
+  }
+
+  /** Dépôt dans la file hors ligne, sous tous les plafonds. false = jeté (sans le dire à l'expéditeur). */
+  private async enqueue(s: ConnState, to: string, env: string, now: number): Promise<boolean> {
+    const L = this.limits;
+    const day = Math.floor(now / 86_400_000);
+    const d = this.senderDaily.get(s.id as string);
+    const count = d && d.day === day ? d.n : 0;
+    if (count >= L.queueMaxPerSenderPerDay) return false;
+    const ipd = this.ipDaily.get(s.ipKey);
+    const ip = ipd && ipd.day === day ? ipd : { day, n: 0, bytes: 0 };
+    if (ip.n >= L.queueMaxPerIpPerDay || ip.bytes + env.length > L.queueMaxBytesPerIpPerDay) return false;
+    if (this.queueBytes === null || now - this.queueBytesAt > 60_000) {
+      this.queueBytes = await this.store.queueTotalBytes();
+      this.queueBytesAt = now;
+    }
+    if (this.queueBytes + env.length > L.queueMaxTotalBytes) return false;
+    const r = await this.store.queuePut(to, s.id as string, env, now, now + L.queueTtlMs, {
+      maxCount: L.queueMaxPerRecipient,
+      maxBytes: L.queueMaxBytesPerRecipient,
+      maxPerPair: L.queueMaxPerPair,
+    });
+    if (r !== 'ok') return false;
+    this.senderDaily.set(s.id as string, { day, n: count + 1 });
+    this.ipDaily.set(s.ipKey, { day, n: ip.n + 1, bytes: ip.bytes + env.length });
+    this.queueBytes = (this.queueBytes ?? 0) + env.length;
+    return true;
   }
 
   private async deliverQueued(conn: Conn, now: number): Promise<void> {
@@ -384,12 +465,14 @@ export class Relay {
 
   /* ── mise en relation aléatoire ────────────────────────────────────────── */
 
-  private search(conn: Conn, m: Frame, now: number): void {
+  private async search(conn: Conn, m: Frame, now: number): Promise<void> {
     const s = conn.state;
     if (s.kind !== 'eph') return this.err(conn, 'forbidden');
     if (!this.searchRate.take(s.connId, now)) return; // relances trop fréquentes : ignorées
     const mode = m.mode as Mode;
     if (!MODES.includes(mode)) return this.err(conn, 'bad-mode');
+    await this.loadAvoid();
+    if (!this.conns.has(conn)) return;
     const textOnly = m.textOnly === true;
     const key = `${mode}|${textOnly ? 1 : 0}`;
     if (s.search && `${s.search.mode}|${s.search.textOnly ? 1 : 0}` !== key) this.unqueue(conn);
@@ -405,6 +488,8 @@ export class Relay {
         continue;
       }
       if (o.id === s.id || s.peers.includes(o.id as string) || o.peers.includes(s.id as string)) continue;
+      // Exclusion après signalement / blocage (entre empreintes d'IP, 24 h, symétrique).
+      if (this.isAvoided(s.ipHash, o.ipHash, now)) continue;
       q.splice(i, 1);
       const self = q.indexOf(conn);
       if (self >= 0) q.splice(self, 1);
@@ -412,6 +497,8 @@ export class Relay {
       o.search = null;
       s.peers = [...s.peers, o.id as string].slice(-this.limits.maxPeersPerEph);
       o.peers = [...o.peers, s.id as string].slice(-this.limits.maxPeersPerEph);
+      this.rememberMatch(s.ipHash, o.id as string, o.ipHash, now);
+      this.rememberMatch(o.ipHash, s.id as string, s.ipHash, now);
       this.send(conn, { t: 'match', peer: o.id, mode, textOnly });
       this.send(other, { t: 'match', peer: s.id, mode, textOnly });
       conn.persist?.();
@@ -432,11 +519,93 @@ export class Relay {
     if (q && i >= 0) q.splice(i, 1);
   }
 
+  /* ── exclusions de mise en relation (signalement / blocage d'un inconnu) ── */
+
+  private rememberMatch(ipHash: string, peer: string, peerIp: string, now: number): void {
+    const list = this.recentMatches.get(ipHash) ?? [];
+    list.push({ peer, peerIp, ts: now });
+    this.recentMatches.set(ipHash, list.slice(-64));
+  }
+
+  /** Fin de connexion éphémère : le délai de grâce de ses mises en relation repart de maintenant. */
+  private touchMatches(s: ConnState, now: number): void {
+    for (const e of this.recentMatches.get(s.ipHash) ?? []) if (s.peers.includes(e.peer)) e.ts = now;
+    for (const p of s.peers) {
+      const peerIp = this.recentMatches.get(s.ipHash)?.find((e) => e.peer === p)?.peerIp;
+      for (const e of (peerIp && this.recentMatches.get(peerIp)) || []) if (e.peer === s.id) e.ts = now;
+    }
+  }
+
+  /**
+   * Empreinte d'IP d'un inconnu que cette connexion (ou une autre de la même IP, peu avant) a rencontré ;
+   * null s'il n'y a pas eu de mise en relation : on n'exclut que ses propres rencontres.
+   */
+  private matchedPeerIp(s: ConnState, target: string, now: number): string | null {
+    const hit = (this.recentMatches.get(s.ipHash) ?? []).filter((e) => e.peer === target).pop();
+    if (hit && (now - hit.ts <= this.limits.avoidWindowMs || s.peers.includes(target))) return hit.peerIp;
+    if (s.peers.includes(target)) return this.recentIp.get(target)?.ipHash ?? null;
+    return null;
+  }
+
+  private async loadAvoid(): Promise<void> {
+    if (!this.avoidLoaded) {
+      this.avoidLoaded = (async () => {
+        for (const r of await this.store.avoidList(this.now())) this.cacheAvoid(r.a, r.b, r.until);
+      })().catch((e: unknown) => {
+        this.avoidLoaded = null;
+        this.log(`exclusions : ${(e as Error)?.message ?? e}`);
+      });
+    }
+    await this.avoidLoaded;
+  }
+
+  private cacheAvoid(a: string, b: string, until: number): void {
+    for (const [x, y] of [
+      [a, b],
+      [b, a],
+    ]) {
+      let m = this.avoidCache.get(x);
+      if (!m) this.avoidCache.set(x, (m = new Map()));
+      m.delete(y);
+      m.set(y, until);
+      // Plafond par IP : l'exclusion la plus ancienne saute (Map = ordre d'insertion).
+      while (m.size > this.limits.avoidMaxPerIp) m.delete(m.keys().next().value as string);
+    }
+  }
+
+  private isAvoided(a: string, b: string, now: number): boolean {
+    const until = this.avoidCache.get(a)?.get(b);
+    return until !== undefined && until > now;
+  }
+
+  /** Enregistre l'exclusion entre deux empreintes d'IP (même IP — CGNAT — : impossible sans tout bloquer, ignorée). */
+  private async addAvoid(a: string, b: string, now: number): Promise<void> {
+    if (a === b) return;
+    await this.loadAvoid();
+    const until = now + this.limits.avoidTtlMs;
+    this.cacheAvoid(a, b, until);
+    await this.store.avoidAdd(a, b, until, now, this.limits.avoidMaxPerIp);
+  }
+
+  private async avoid(conn: Conn, m: Frame, now: number): Promise<void> {
+    const s = conn.state;
+    const ref = typeof m.ref === 'string' && REF_RULE.test(m.ref) ? m.ref : undefined;
+    if (s.kind === 'presence') return this.err(conn, 'forbidden', ref);
+    const target = m.target;
+    if (typeof target !== 'string' || !ID_RULE.test(target)) return this.err(conn, 'bad-target', ref);
+    if (!this.avoidRate.take(s.ipHash, now)) return this.err(conn, 'rate', ref);
+    const peerIp = this.matchedPeerIp(s, target, now);
+    if (!peerIp) return this.err(conn, 'bad-target', ref);
+    await this.addAvoid(s.ipHash, peerIp, now);
+    this.send(conn, { t: 'avoid-ok', ref, target });
+  }
+
   /* ── présence entre amis (jetons aveugles) ─────────────────────────────── */
 
   private presence(conn: Conn, m: Frame, now: number): void {
     const s = conn.state;
-    if (s.kind === 'eph') return this.err(conn, 'forbidden');
+    // Jetons uniquement sur la connexion « presence » (clé jetable) : jamais liés à un id long terme.
+    if (s.kind !== 'presence') return this.err(conn, 'forbidden');
     if (!Array.isArray(m.tokens)) return this.err(conn, 'bad-tokens');
     if (!this.presenceRate.take(s.connId, now)) return this.err(conn, 'rate');
     const list = [...new Set(m.tokens.filter((t): t is string => typeof t === 'string' && TOKEN_RULE.test(t)))].slice(0, this.limits.maxPresenceTokens);
@@ -477,7 +646,8 @@ export class Relay {
   private async turnCreds(conn: Conn, now: number): Promise<void> {
     if (conn.state.kind === 'presence') return this.err(conn, 'forbidden');
     if (!this.turn) return this.err(conn, 'turn-unavailable');
-    if (!this.turnRate.take(conn.state.connId, now)) return this.err(conn, 'rate');
+    // Par connexion ET par IP : ouvrir des dizaines de connexions éphémères ne multiplie pas les identifiants.
+    if (!this.turnRate.take(conn.state.connId, now) || !this.turnIpRate.take(conn.state.ipKey, now)) return this.err(conn, 'rate');
     try {
       const r = await this.turn.issue(now);
       this.send(conn, { t: 'turn', iceServers: r.iceServers, ttl: r.ttl });
@@ -516,6 +686,11 @@ export class Relay {
       reportedIpHash: this.recentIp.get(reported)?.ipHash ?? null,
       wasPeer: s.peers.includes(reported),
     });
+    // Signaler un inconnu, c'est aussi ne plus jamais lui être présenté (24 h, entre IP).
+    if (s.kind === 'eph') {
+      const peerIp = this.matchedPeerIp(s, reported, now);
+      if (peerIp) await this.addAvoid(s.ipHash, peerIp, now);
+    }
     this.send(conn, { t: 'report-ok', ref, id });
   }
 

@@ -7,11 +7,14 @@
  *                       sig = ECDSA-P256(authMessage(host, kind, nonce))
  *  serveur → client   {t:'ready', id, kind}
  *
- *  {t:'send', to, env, store?, ref?}  → {t:'ack', ref, status:'delivered'|'queued'|'offline'}
+ *  {t:'send', to, env, store?, ref?}  → {t:'ack', ref, status:'accepted'}
+ *       (toujours 'accepted' : le relais ne révèle pas si le destinataire est en ligne, ni si sa file est pleine)
  *  {t:'search', mode, textOnly?} / {t:'unsearch'}         (kind 'eph')
  *       → {t:'match', peer, mode, textOnly}
- *  {t:'presence', tokens:[hex…]}                          (kind 'presence' ou 'main')
+ *  {t:'presence', tokens:[hex…]}                          (kind 'presence' uniquement)
  *       → {t:'presence', token, online}
+ *  {t:'avoid', target, ref?} → {t:'avoid-ok', ref, target}   (kind 'eph' ou 'main' : ne plus être
+ *       apparié avec un inconnu rencontré récemment ; aussi déclenché par un signalement depuis 'eph')
  *  {t:'turn'}          → {t:'turn', iceServers, ttl}
  *  {t:'report', reported, reason, details?, evidence?, ref?} → {t:'report-ok', ref, id}
  *  {t:'got', qids:[…]} (accusé des messages hors ligne reçus)
@@ -58,6 +61,8 @@ export interface Limits {
   maxStrikes: number;
   searchRatePerSec: number;
   turnPerMinute: number;
+  /** Identifiants TURN délivrés par IP (préfixe /64 en IPv6), toutes connexions confondues, par 10 min. */
+  turnPerIpPer10Min: number;
   presencePerMinute: number;
   maxPresenceTokens: number;
   reportsPer10Min: number;
@@ -69,12 +74,32 @@ export interface Limits {
   queueMaxPerRecipient: number;
   queueMaxBytesPerRecipient: number;
   queueMaxPerSenderPerDay: number;
+  /** Enveloppes en attente max pour un même couple (expéditeur, destinataire). */
+  queueMaxPerPair: number;
+  /** Dépôts hors ligne par IP et par jour (nombre / octets) — rotation de clés sans effet. */
+  queueMaxPerIpPerDay: number;
+  queueMaxBytesPerIpPerDay: number;
+  /** Plafond global de la file hors ligne (octets), tous destinataires confondus. */
+  queueMaxTotalBytes: number;
+  /**
+   * Taille max d'une enveloppe MISE EN FILE (plus petite que maxEnvelopeBytes : seuls des DM et des
+   * paquets de clés sont stockés ; le plus gros cas légitime mesuré ≈ 5 Kio — DM de 1000 caractères
+   * à 3 octets UTF-8, chiffré Olm (message pré-clé), en base64, signé).
+   */
+  storedEnvelopeMaxBytes: number;
   queueBatch: number;
   /** Signalements conservés (ms). */
   reportTtlMs: number;
   /** Paires mémorisées par connexion éphémère (autorisées à se parler, jamais re-appariées). */
   maxPeersPerEph: number;
   maxQueueLength: number;
+  /** Exclusion de mise en relation après signalement / blocage d'un inconnu (entre empreintes d'IP). */
+  avoidTtlMs: number;
+  /** Exclusions actives max par empreinte d'IP (les plus anciennes sautent). */
+  avoidMaxPerIp: number;
+  /** Délai après la fin d'une mise en relation pendant lequel on peut encore exclure ce pair. */
+  avoidWindowMs: number;
+  avoidPer10Min: number;
   /** Mémoire id → empreinte d'IP, pour pouvoir bannir l'IP d'un id signalé peu après (RAM uniquement). */
   recentIpTtlMs: number;
   maxBufferedBytes: number;
@@ -96,6 +121,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxStrikes: 200,
   searchRatePerSec: 2,
   turnPerMinute: 10,
+  turnPerIpPer10Min: 30,
   presencePerMinute: 12,
   maxPresenceTokens: 512,
   reportsPer10Min: 5,
@@ -106,10 +132,19 @@ export const DEFAULT_LIMITS: Limits = {
   queueMaxPerRecipient: 500,
   queueMaxBytesPerRecipient: 8 * 1024 * 1024,
   queueMaxPerSenderPerDay: 500,
+  queueMaxPerPair: 50,
+  queueMaxPerIpPerDay: 2000,
+  queueMaxBytesPerIpPerDay: 16 * 1024 * 1024,
+  queueMaxTotalBytes: 2 * 1024 * 1024 * 1024,
+  storedEnvelopeMaxBytes: 16 * 1024,
   queueBatch: 100,
   reportTtlMs: 180 * 24 * 3600 * 1000,
   maxPeersPerEph: 8,
   maxQueueLength: 20_000,
+  avoidTtlMs: 24 * 3600 * 1000,
+  avoidMaxPerIp: 200,
+  avoidWindowMs: 5 * 60 * 1000,
+  avoidPer10Min: 30,
   recentIpTtlMs: 24 * 3600 * 1000,
   maxBufferedBytes: 2 * 1024 * 1024,
 };

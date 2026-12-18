@@ -73,7 +73,7 @@ describe('routage 1:1', () => {
     const b = await connect(srv);
     const c = await connect(srv);
     a.send({ t: 'send', to: b.key.id, env: env(7), ref: 'r1' });
-    assert.deepEqual(await a.type('ack'), { t: 'ack', ref: 'r1', status: 'delivered' });
+    assert.deepEqual(await a.type('ack'), { t: 'ack', ref: 'r1', status: 'accepted' });
     const m = await b.type('msg');
     assert.equal(m.from, a.key.id);
     assert.deepEqual(m.env, env(7));
@@ -81,10 +81,10 @@ describe('routage 1:1', () => {
     [a, b, c].forEach((x) => x.close());
   });
 
-  test('destinataire hors ligne sans store → offline', async () => {
+  test('destinataire hors ligne sans store → accepted (aucun oracle de présence)', async () => {
     const a = await connect(srv);
     a.send({ t: 'send', to: 'f'.repeat(40), env: env(), ref: 'x' });
-    assert.equal((await a.type('ack')).status, 'offline');
+    assert.equal((await a.type('ack')).status, 'accepted');
     a.close();
   });
 
@@ -109,8 +109,9 @@ describe('routage 1:1', () => {
     const m = await connect(srv, 'main');
     e.send({ t: 'send', to: m.key.id, env: env(), ref: '1' });
     assert.equal((await e.type('err')).code, 'forbidden');
+    // Vers un éphémère en ligne non apparié : jeté en silence, même accusé que s'il était hors ligne.
     m.send({ t: 'send', to: e.key.id, env: env(), ref: '2' });
-    assert.equal((await m.type('err')).code, 'forbidden');
+    assert.deepEqual(await m.type('ack'), { t: 'ack', ref: '2', status: 'accepted' });
     assert.deepEqual(await e.quiet(), []);
     e.close();
     m.close();
@@ -136,7 +137,7 @@ describe('mise en relation aléatoire (file serveur)', () => {
     assert.equal(mb.peer, a.key.id);
     assert.equal(ma.mode, 'voice');
     a.send({ t: 'send', to: b.key.id, env: env(1), ref: 'i' });
-    assert.equal((await a.type('ack')).status, 'delivered');
+    assert.equal((await a.type('ack')).status, 'accepted');
     assert.equal((await b.type('msg')).from, a.key.id);
     // le troisième (mode texte) n'a rien vu et ne peut pas leur écrire
     assert.deepEqual(await t.quiet(), []);

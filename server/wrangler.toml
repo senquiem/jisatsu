@@ -25,7 +25,7 @@ new_sqlite_classes = ["RelayHub", "LegalLog"]
 # Vide = en-tête Host de la requête.
 RELAY_HOST = ""
 # Origine(s) autorisée(s) de l'app, séparées par des virgules (ex. "https://monpseudo.github.io").
-ALLOWED_ORIGINS = ""
+ALLOWED_ORIGINS = "https://senquiem.github.io"
 
 # Secrets (JAMAIS ici) — à définir avec `npx wrangler secret put NOM` :
 #   IP_HASH_SECRET, ADMIN_TOKEN, LEGAL_LOG_PUBLIC_KEY, CF_TURN_KEY_ID, CF_TURN_API_TOKEN
