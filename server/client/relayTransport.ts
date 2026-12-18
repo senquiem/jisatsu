@@ -47,6 +47,11 @@ export interface RelayTransportOptions {
   url?: string;
   /** Liste des ids d'amis (pour la présence). Défaut : localStorage `onde.friends.<id principal>`. */
   friendIds?: () => string[];
+  /**
+   * Stockage des clés de présence des amis (révèle la liste d'amis : à chiffrer au repos si possible,
+   * ex. le coffre de l'app). Défaut : localStorage.
+   */
+  storage?: { get(key: string): string | null; set(key: string, value: string): void };
 }
 
 export interface RelayReport {
@@ -250,9 +255,12 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   /* Requêtes avec réponse (TURN, signalement). */
   let refSeq = 0;
   const pending = new Map<string, (m: Frame | null) => void>();
+  /** Le relais ne renvoie pas `ref` dans ses réponses TURN : on les sert dans l'ordre des demandes. */
+  const pendingTurn: string[] = [];
   const request = (link: Link, obj: Frame, ms = 8000) =>
     new Promise<Frame | null>((ok) => {
       const ref = `c${++refSeq}`;
+      if (obj.t === 'turn') pendingTurn.push(ref);
       const timer = timers.setTimeout(() => {
         pending.delete(ref);
         ok(null);
@@ -315,9 +323,14 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   };
 
   const onFrame = (link: Link, m: Frame) => {
-    if (typeof m.ref === 'string' && pending.has(m.ref) && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'err')) {
-      pending.get(m.ref)?.(m);
-      pending.delete(m.ref);
+    let ref = typeof m.ref === 'string' && pending.has(m.ref) ? m.ref : undefined;
+    if (!ref && (m.t === 'turn' || (m.t === 'err' && m.code === 'turn-unavailable'))) {
+      while (pendingTurn.length && !pending.has(pendingTurn[0])) pendingTurn.shift();
+      ref = pendingTurn.shift();
+    }
+    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'err')) {
+      pending.get(ref)?.(m);
+      pending.delete(ref);
       return;
     }
     switch (m.t) {
@@ -363,13 +376,15 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   let myPresencePub: string | null = null;
   const sharedKeys = new Map<string, Promise<CryptoKey>>();
   const pkxSent = new Map<string, number>();
+  const pkxReplied = new Map<string, number>();
   let lastTokens = '';
   let lastTokensAt = 0;
 
   const friendKeysKey = () => `miside.relay.pk.${mainId}`;
+  const store = opts.storage ?? { get: lsGet, set: lsSet };
   const friendKeys = (): Record<string, string> => {
     try {
-      return JSON.parse(lsGet(friendKeysKey()) ?? '{}') as Record<string, string>;
+      return JSON.parse(store.get(friendKeysKey()) ?? '{}') as Record<string, string>;
     } catch {
       return {};
     }
@@ -378,7 +393,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   const getKeys = () => ({ ...memoryKeys, ...friendKeys() });
   const setKey = (id: string, pub: string) => {
     memoryKeys = { ...getKeys(), [id]: pub };
-    lsSet(friendKeysKey(), JSON.stringify(memoryKeys));
+    store.set(friendKeysKey(), JSON.stringify(memoryKeys));
     sharedKeys.delete(id);
   };
 
@@ -408,7 +423,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
 
   const sendPkx = (friend: string, reply: boolean) => {
     if (!mainId || !myPresencePub) return;
-    pkxSent.set(friend, Date.now());
+    (reply ? pkxReplied : pkxSent).set(friend, Date.now());
     transport.send({ from: mainId, to: friend, type: PKX, data: { k: myPresencePub, r: reply ? 0 : 1 } });
   };
 
@@ -422,7 +437,9 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       return;
     }
     if (getKeys()[from] !== d.k) setKey(from, d.k);
-    if (d.r === 1 && Date.now() - (pkxSent.get(from) ?? 0) > 5000) sendPkx(from, true);
+    // Toujours répondre à une demande (r=1), au plus une fois toutes les 5 s : si notre propre demande
+    // est partie juste avant que l'autre nous ajoute, elle a été ignorée et il attend cette réponse.
+    if (d.r === 1 && Date.now() - (pkxReplied.get(from) ?? 0) > 5000) sendPkx(from, true);
     void refreshPresence(true);
   };
 
@@ -467,7 +484,10 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       async () => (await generateIdentity(false)).identity,
       onFrame,
       () => {
+        // Nouvelle connexion : le relais a oublié nos jetons, l'état « en ligne » repart de zéro
+        // (sinon un ami parti pendant la coupure resterait affiché en ligne indéfiniment).
         onlineTokens.clear();
+        onlineFriends.clear();
         void refreshPresence(true);
       },
     );
