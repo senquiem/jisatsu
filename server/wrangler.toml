@@ -1,0 +1,31 @@
+# Relais MiSide — Cloudflare Workers + Durable Objects (voir README.md, option A)
+name = "miside-relay"
+main = "src/cloudflare/worker.ts"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+# Aucun journal persistant côté Cloudflare activé par nous (pas de Workers Logs / Logpush).
+[observability]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "RelayHub"
+
+[[durable_objects.bindings]]
+name = "LEGAL"
+class_name = "LegalLog"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayHub", "LegalLog"]
+
+[vars]
+# Domaine du relais tel que le client le voit (ex. "miside-relay.monpseudo.workers.dev").
+# Vide = en-tête Host de la requête.
+RELAY_HOST = ""
+# Origine(s) autorisée(s) de l'app, séparées par des virgules (ex. "https://monpseudo.github.io").
+ALLOWED_ORIGINS = ""
+
+# Secrets (JAMAIS ici) — à définir avec `npx wrangler secret put NOM` :
+#   IP_HASH_SECRET, ADMIN_TOKEN, LEGAL_LOG_PUBLIC_KEY, CF_TURN_KEY_ID, CF_TURN_API_TOKEN

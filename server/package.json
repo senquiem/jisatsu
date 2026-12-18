@@ -1,0 +1,31 @@
+{
+  "name": "miside-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relais de signalisation MiSide : routage 1:1, file de mise en relation, file hors ligne chiffrée, TURN éphémère, signalements, journal légal (décret 2021-1362).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning --import tsx src/node/server.ts",
+    "test": "node --disable-warning=ExperimentalWarning --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "mod": "node --import tsx scripts/mod.ts",
+    "legal:keygen": "node --import tsx scripts/legal-keygen.ts",
+    "legal:decrypt": "node --import tsx scripts/legal-decrypt.ts",
+    "cf:dev": "npx wrangler@4 dev",
+    "cf:deploy": "npx wrangler@4 deploy",
+    "smoke": "node --disable-warning=ExperimentalWarning --import tsx scripts/smoke.ts"
+  },
+  "dependencies": {
+    "tsx": "^4.23.16",
+    "ws": "^8.23.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.3"
+  }
+}

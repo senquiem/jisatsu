@@ -1,0 +1,91 @@
+# MiSide — relais + TURN + HTTPS sur un seul petit serveur (option B du README).
+# Lancement : docker compose up -d --build   (depuis le dossier deploy/, avec le fichier .env rempli)
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      IP_HASH_SECRET: ${IP_HASH_SECRET:?IP_HASH_SECRET manquant}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN manquant}
+      RELAY_HOST: ${DOMAIN:?DOMAIN manquant}
+      ALLOWED_ORIGINS: ${APP_ORIGIN:-}
+      LEGAL_LOG_PUBLIC_KEY: ${LEGAL_LOG_PUBLIC_KEY:-}
+      TURN_SECRET: ${TURN_SECRET:?TURN_SECRET manquant}
+      TURN_URLS: turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
+      TURN_TTL: "600"
+    volumes:
+      # Chemin (ex. /opt/miside/data) = dossier de l'hôte ; sinon volume Docker nommé.
+      - ${RELAY_DATA_DIR:-relay_data}:/data     # file hors ligne chiffrée, signalements, bannissements
+      - ${LEGAL_LOG_DIR:-legal_log}:/legal      # journal légal (séparé, 1 an, ajout seul)
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [relay]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  coturn:
+    image: coturn/coturn:4.6
+    restart: unless-stopped
+    network_mode: host          # nécessaire pour la plage de ports UDP du relais média
+    user: "0:0"                 # lit le certificat de Caddy au démarrage, puis abandonne ses droits (--proc-user)
+    volumes:
+      - caddy_data:/caddy:ro
+    command:
+      - -n
+      - --log-file=stdout
+      - --simple-log
+      - --no-cli
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --realm=${DOMAIN}
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      - --min-port=49152
+      - --max-port=65535
+      - --external-ip=${EXTERNAL_IP:?EXTERNAL_IP manquant (IP publique du serveur)}
+      - --cert=/caddy/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${DOMAIN}/${DOMAIN}.crt
+      - --pkey=/caddy/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${DOMAIN}/${DOMAIN}.key
+      - --no-tlsv1
+      - --no-tlsv1_1
+      - --no-multicast-peers
+      - --no-software-attribute
+      - --stale-nonce=600
+      - --user-quota=12
+      - --total-quota=1200
+      - --max-bps=1500000
+      # Interdit de relayer vers le réseau interne du serveur (anti-SSRF)
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --proc-user=nobody
+      - --proc-group=nogroup
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+volumes:
+  relay_data:
+  legal_log:
+  caddy_data:
+  caddy_config:

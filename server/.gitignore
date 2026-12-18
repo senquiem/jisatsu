@@ -1,0 +1,11 @@
+node_modules/
+data/
+legal/
+.wrangler/
+.dev.vars
+.env
+*.db
+*.db-wal
+*.db-shm
+legal-private-key*.txt
+test/.tmp-client/

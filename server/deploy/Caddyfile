@@ -1,0 +1,20 @@
+# HTTPS automatique (Let's Encrypt). Aucun journal d'accès n'est écrit (pas de directive « log »).
+{$DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+	handle /ws {
+		reverse_proxy relay:8787 {
+			header_up X-Real-Port {remote_port}
+		}
+	}
+	handle /health {
+		respond "ok" 200
+	}
+	handle {
+		respond 404
+	}
+}

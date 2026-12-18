@@ -1,0 +1,4 @@
+# Pour `npm run cf:dev` (tests en local uniquement) : copier en .dev.vars
+IP_HASH_SECRET=change-moi-dev-0123456789
+ADMIN_TOKEN=change-moi-dev-admin-0123456789abcd
+ALLOW_INSECURE_DEV=1
