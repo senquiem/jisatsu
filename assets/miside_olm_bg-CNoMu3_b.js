@@ -1,0 +1,1 @@
+var e=new URL(`miside_olm_bg-Red4AwDz.wasm`,import.meta.url).href;export{e as default};
