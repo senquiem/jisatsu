@@ -29,7 +29,7 @@ jobs:
       - name: Projet Android
         run: |
           npx cap add android
-          npx @capacitor/assets generate --android --iconBackgroundColor '#14154A' --iconBackgroundColorDark '#14154A' --splashBackgroundColor '#14154A' --splashBackgroundColorDark '#14154A'
+          npx @capacitor/assets generate --android --iconBackgroundColor "#121318" --iconBackgroundColorDark "#121318" --splashBackgroundColor "#121318" --splashBackgroundColorDark "#121318"
           npx cap sync android
       - name: Permissions micro / caméra + version
         run: |
