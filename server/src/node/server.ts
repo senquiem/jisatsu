@@ -12,7 +12,8 @@ import { createAdminHandler } from '../core/admin';
 import { SqlLegalStore } from '../core/legal';
 import { originAllowed, parseOrigins } from '../core/origin';
 import { DEFAULT_LIMITS, type Limits } from '../core/protocol';
-import { Relay, type Conn } from '../core/relay';
+import { aiConfigFromEnv, BotBrain, type BotBrainOptions } from '../core/bots';
+import { Relay, type BotLimits, type Conn } from '../core/relay';
 import { SqlRelayStore } from '../core/store';
 import { coturnProvider, type TurnProvider } from '../core/turn';
 import { openSqlite } from './sqlite';
@@ -32,6 +33,8 @@ export interface ServerConfig {
   legalPublicKey: string | null;
   turn: TurnProvider | null;
   limits?: Partial<Limits>;
+  /** Personnages IA (API compatible OpenAI, Groq par défaut). Sans clé : désactivés. */
+  ai?: (BotBrainOptions & Partial<BotLimits>) | null;
   now?: () => number;
   quiet?: boolean;
 }
@@ -54,6 +57,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     requireTls: env.REQUIRE_TLS !== '0',
     allowedOrigins: parseOrigins(env.ALLOWED_ORIGINS),
     legalPublicKey: env.LEGAL_LOG_PUBLIC_KEY || null,
+    ai: aiConfigFromEnv(env),
     turn: env.TURN_SECRET && turnUrls.length ? coturnProvider({ secret: env.TURN_SECRET, urls: turnUrls, ttlSec: Number(env.TURN_TTL ?? 600) }) : null,
   };
 }
@@ -88,7 +92,16 @@ export async function startServer(cfg: ServerConfig): Promise<RunningServer> {
   if (!cfg.legalPublicKey) log('⚠ LEGAL_LOG_PUBLIC_KEY absent : le journal légal est stocké en clair (voir README).');
   if (!cfg.turn) log('⚠ TURN non configuré (TURN_SECRET / TURN_URLS) : les inconnus ne pourront pas masquer leur IP.');
 
-  const relay = new Relay({ store, legal, turn: cfg.turn, ipHashSecret: cfg.ipHashSecret, host: cfg.relayHost, limits: cfg.limits, now: cfg.now, log });
+  const bots = cfg.ai ? new BotBrain({ ...cfg.ai, now: cfg.ai.now ?? cfg.now, log }) : null;
+  if (bots?.enabled) log(`personnages IA actifs (${bots.model})`);
+  else log('personnages IA désactivés (AI_API_KEY absente : « sudo miside-ia » pour l’ajouter)');
+  const botLimits: Partial<BotLimits> = {};
+  if (cfg.ai?.dailyMax) botLimits.dailyMax = cfg.ai.dailyMax;
+  if (cfg.ai?.ipPer10Min) botLimits.ipPer10Min = cfg.ai.ipPer10Min;
+  if (cfg.ai?.ipPerDay) botLimits.ipPerDay = cfg.ai.ipPerDay;
+  if (cfg.ai?.connEverySec) botLimits.connEverySec = cfg.ai.connEverySec;
+  if (cfg.ai?.connBurst) botLimits.connBurst = cfg.ai.connBurst;
+  const relay = new Relay({ store, legal, turn: cfg.turn, ipHashSecret: cfg.ipHashSecret, host: cfg.relayHost, limits: cfg.limits, now: cfg.now, log, bots, botLimits });
   const limits = { ...DEFAULT_LIMITS, ...(cfg.limits ?? {}) };
 
   const http: Server = createServer((req, res) => {

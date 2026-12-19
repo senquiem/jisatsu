@@ -11,6 +11,8 @@
  *       (toujours 'accepted' : le relais ne révèle pas si le destinataire est en ligne, ni si sa file est pleine)
  *  {t:'search', mode, textOnly?} / {t:'unsearch'}         (kind 'eph')
  *       → {t:'match', peer, mode, textOnly}
+ *       → {t:'alone', bots, personas?}   (personne d'autre ne cherche ; la connexion reste dans la file)
+ *  {t:'bot', persona, history, ref}       → {t:'bot-reply', ref, parts, end?}   (kind 'eph', personnages IA)
  *  {t:'presence', tokens:[hex…]}                          (kind 'presence' uniquement)
  *       → {t:'presence', token, online}
  *  {t:'avoid', target, ref?} → {t:'avoid-ok', ref, target}   (kind 'eph' ou 'main' : ne plus être

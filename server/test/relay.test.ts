@@ -140,7 +140,7 @@ describe('mise en relation aléatoire (file serveur)', () => {
     assert.equal((await a.type('ack')).status, 'accepted');
     assert.equal((await b.type('msg')).from, a.key.id);
     // le troisième (mode texte) n'a rien vu et ne peut pas leur écrire
-    assert.deepEqual(await t.quiet(), []);
+    assert.deepEqual((await t.quiet()).filter((m) => m.t !== 'alone'), []);
     t.send({ t: 'send', to: a.key.id, env: env(), ref: 'z' });
     assert.equal((await t.type('err')).code, 'forbidden');
     [a, b, t].forEach((x) => x.close());
@@ -152,7 +152,7 @@ describe('mise en relation aléatoire (file serveur)', () => {
     a.send({ t: 'search', mode: 'text', textOnly: true });
     await sleep(20);
     b.send({ t: 'search', mode: 'text' });
-    assert.deepEqual(await a.quiet(100), []);
+    assert.deepEqual((await a.quiet(100)).filter((m) => m.t !== 'alone'), []);
     b.send({ t: 'unsearch' });
     await sleep(600);
     b.send({ t: 'search', mode: 'text', textOnly: true });
@@ -163,7 +163,7 @@ describe('mise en relation aléatoire (file serveur)', () => {
     a.send({ t: 'search', mode: 'text', textOnly: true });
     await sleep(20);
     b.send({ t: 'search', mode: 'text', textOnly: true });
-    assert.deepEqual(await a.quiet(150), []);
+    assert.deepEqual((await a.quiet(150)).filter((m) => m.t !== 'alone'), []);
     a.close();
     b.close();
   });

@@ -71,6 +71,7 @@ C'est fini.
 | voir les bannis | `sudo miside-mod bans` |
 | débannir une IP | `sudo miside-mod unban ip <valeur>` |
 | état du serveur | `sudo miside-mod stats` |
+| activer les personnages IA quand personne n'est en ligne (clé Groq gratuite, demandée sans l'afficher) | `sudo miside-ia` (`status`, `off`) — voir docs/PROTOCOLE.md §7 |
 | exporter le journal légal (réquisition) | `sudo miside-mod legal-export 2027-01-01 2027-01-31 > export.json` |
 | désinstaller (le journal légal est conservé) | `sudo bash /opt/miside/server/uninstall.sh` |
 

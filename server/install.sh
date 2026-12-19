@@ -227,6 +227,14 @@ TURN_SECRET=$(get_env TURN_SECRET);       [ -n "$TURN_SECRET" ]    || TURN_SECRE
 APP_ORIGIN=${MISIDE_APP_ORIGIN:-$(get_env APP_ORIGIN)}
 [ -n "$APP_ORIGIN" ] || APP_ORIGIN=$DEFAULT_APP_ORIGIN
 LEGAL_LOG_PUBLIC_KEY=$(get_env LEGAL_LOG_PUBLIC_KEY)
+# Personnages IA : clé ajoutée plus tard par « sudo miside-ia » (jamais générée ni affichée ici).
+# Sans clé, ils sont simplement désactivés. Anciens noms (OPENAI_*) repris s'ils existent.
+AI_API_KEY=$(get_env AI_API_KEY); [ -n "$AI_API_KEY" ] || AI_API_KEY=$(get_env OPENAI_API_KEY)
+AI_OPTS=""
+for v in AI_BASE_URL AI_MODEL AI_FALLBACK_MODEL AI_GUARD_MODEL AI_DAILY_MAX AI_IP_PER_10MIN AI_IP_PER_DAY; do
+  val=$(get_env "$v")
+  if [ -n "$val" ]; then AI_OPTS="$AI_OPTS$v=$val"$'\n'; fi
+done
 write_env() {
   (
     umask 077
@@ -243,7 +251,9 @@ LEGAL_LOG_DIR=$LEGAL_DIR
 COTURN_CONF=$COTURN_CONF
 SECRETS_SHOWN=$SECRETS_SHOWN
 EXTERNAL_IP=$PUBLIC_IP
+AI_API_KEY=$AI_API_KEY
 EOF
+    printf '%s' "$AI_OPTS" >> "$ENV_FILE.tmp"
   )
   chmod 600 "$ENV_FILE.tmp"; chown root:root "$ENV_FILE.tmp"; mv -f "$ENV_FILE.tmp" "$ENV_FILE"
 }
@@ -497,6 +507,63 @@ EOF
 chmod 750 /usr/local/bin/miside-mod
 ok "commande « sudo miside-mod list » disponible"
 
+# Clé de l'IA des personnages (Groq, gratuit) : demandée sans écho, écrite dans .env (600), relais relancé.
+cat > /usr/local/bin/miside-ia <<'EOF'
+#!/bin/bash
+# MiSide (install.sh) — personnages IA quand personne n'est en ligne.
+#   sudo miside-ia          enregistrer / remplacer la clé (Groq : https://console.groq.com/keys)
+#   sudo miside-ia status   état
+#   sudo miside-ia off      retirer la clé (personnages désactivés)
+set -euo pipefail
+ENV_FILE=/opt/miside/.env
+C=(docker compose -p miside --env-file "$ENV_FILE" -f /opt/miside/server/deploy/docker-compose.yml)
+[ "$(id -u)" -eq 0 ] || { echo "Lancez : sudo miside-ia" >&2; exit 1; }
+[ -f "$ENV_FILE" ] || { echo "$ENV_FILE introuvable : installez d'abord le relais." >&2; exit 1; }
+BASE_URL=$(grep -E '^AI_BASE_URL=' "$ENV_FILE" | head -1 | cut -d= -f2- || true)
+BASE_URL=${BASE_URL:-https://api.groq.com/openai/v1}
+set_key() {
+  local tmp
+  tmp=$(mktemp "$ENV_FILE.XXXXXX")
+  chmod 600 "$tmp"
+  grep -v -E '^(AI_API_KEY|OPENAI_API_KEY)=' "$ENV_FILE" > "$tmp" || true
+  printf 'AI_API_KEY=%s\n' "$1" >> "$tmp"
+  chown root:root "$tmp"
+  mv -f "$tmp" "$ENV_FILE"
+}
+restart() { "${C[@]}" up -d --no-deps relay >/dev/null; }
+case "${1:-}" in
+  status)
+    if grep -qE '^(AI_API_KEY|OPENAI_API_KEY)=.+' "$ENV_FILE"; then echo "Personnages IA : clé configurée (${BASE_URL})"; else echo "Personnages IA : désactivés (aucune clé)"; fi
+    exit 0 ;;
+  off) set_key ""; restart; echo "Personnages IA désactivés."; exit 0 ;;
+  "") ;;
+  *) echo "Usage : sudo miside-ia [status|off]" >&2; exit 1 ;;
+esac
+echo "Clé gratuite : https://console.groq.com/keys  →  « Create API Key »"
+IN=/dev/stdin; [ -r /dev/tty ] && IN=/dev/tty
+read -rs -p "Colle la clé (rien ne s'affiche) puis Entrée : " KEY < "$IN"; echo
+KEY=$(printf '%s' "$KEY" | tr -d '[:space:]')
+case "$KEY" in ''|*[!A-Za-z0-9_.-]*) echo "Clé vide ou invalide : rien n'a changé." >&2; exit 1 ;; esac
+[ "${#KEY}" -ge 20 ] || { echo "Clé trop courte : rien n'a changé." >&2; exit 1; }
+# Vérification (la clé passe par un fichier 600, jamais sur la ligne de commande visible dans ps).
+HDR=$(mktemp); chmod 600 "$HDR"; trap 'rm -f "$HDR"' EXIT
+printf 'Authorization: Bearer %s\n' "$KEY" > "$HDR"
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$HDR" "$BASE_URL/models" 2>/dev/null || echo 000)
+rm -f "$HDR"
+case "$CODE" in
+  200) echo "  ✔ clé acceptée par le fournisseur" ;;
+  401|403) echo "Clé refusée par le fournisseur (HTTP $CODE) : rien n'a changé." >&2; exit 1 ;;
+  *) echo "  ⚠ vérification impossible (HTTP $CODE) : clé enregistrée quand même" ;;
+esac
+set_key "$KEY"
+unset KEY
+restart
+echo "  ✔ personnages IA actifs (relais relancé). Statistiques : sudo miside-mod stats"
+EOF
+chmod 750 /usr/local/bin/miside-ia
+rm -f /usr/local/bin/miside-openai
+ok "commande « sudo miside-ia » disponible (clé de l'IA des personnages)"
+
 # Test de bout en bout
 SMOKE_LOG=$(mktemp /tmp/miside-smoke.XXXXXX)
 if "${COMPOSE[@]}" exec -T relay node --import tsx scripts/smoke.ts "wss://$DOMAIN/ws" >"$SMOKE_LOG" 2>&1; then
@@ -532,6 +599,11 @@ if [ -n "$LEGAL_PRIVATE_KEY" ]; then
   echo
 fi
 echo "Modération :  sudo miside-mod list     (aide : sudo miside-mod)"
+if [ -n "$AI_API_KEY" ]; then
+  echo "Personnages IA : actifs (clé enregistrée). Changer : sudo miside-ia"
+else
+  echo "Personnages IA : désactivés. Pour les activer (gratuit, Groq) : sudo miside-ia"
+fi
 echo "Mise à jour : relancez la même commande d'installation."
 SECRETS_SHOWN=1; write_env
 }

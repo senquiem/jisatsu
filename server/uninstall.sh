@@ -12,7 +12,7 @@ if [ -f "$BASE/server/deploy/docker-compose.yml" ]; then
   docker compose -p miside --env-file "$BASE/.env" -f "$BASE/server/deploy/docker-compose.yml" down --remove-orphans ${1:+--volumes} || true
 fi
 systemctl disable --now miside-update.timer >/dev/null 2>&1 || true
-rm -f /etc/cron.weekly/miside-coturn /usr/local/bin/miside-mod /usr/local/sbin/miside-update \
+rm -f /etc/cron.weekly/miside-coturn /usr/local/bin/miside-mod /usr/local/bin/miside-ia /usr/local/sbin/miside-update \
   /etc/systemd/system/miside-update.service /etc/systemd/system/miside-update.timer /etc/systemd/journald.conf.d/miside.conf
 systemctl daemon-reload >/dev/null 2>&1 || true
 if [ "${1:-}" = "--purge" ]; then

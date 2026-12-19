@@ -33,6 +33,8 @@ Le code commun est dans `src/core/` (protocole, routage, limites, stockage SQL, 
 | C→S | `{t:'got', qids}` | accusé de réception de la file hors ligne : les messages sont supprimés |
 | C→S | `{t:'search', mode, textOnly?}` / `{t:'unsearch'}` | réservé aux connexions éphémères |
 | S→C | `{t:'match', peer, mode, textOnly}` | pair attribué par le serveur |
+| S→C | `{t:'alone', bots, personas?}` | personne d'autre ne cherche (envoyé une fois, quand la connexion entre dans la file). `bots:true` seulement si une clé IA est configurée et que le plafond du jour n'est pas atteint ; `personas` = données publiques des 5 personnages (`id, pseudo, gender, age, city, bio, seed`, jamais la consigne). La connexion **reste dans la file** : une vraie personne qui arrive est appariée avec elle (`match`) |
+| C→S | `{t:'bot', persona, history:[{r:'u'\|'b', c}], ref}` → `{t:'bot-reply', ref, parts:[…], end?}` | personnage IA (connexion `eph` uniquement, voir §7). Sans état côté serveur : l'historique est renvoyé à chaque tour (30 messages / 6000 caractères max, message utilisateur ≤ 500 caractères). Erreurs : `bot-off`, `bad-persona`, `bad-history`, `bot-busy`, `bot-rate`, `bot-limit` |
 | C→S | `{t:'presence', tokens}` | jusqu'à 512 jetons hexadécimaux — connexion `presence` uniquement |
 | S→C | `{t:'presence', token, online}` | un autre détenteur du jeton est (ou n'est plus) connecté |
 | C→S | `{t:'avoid', target, ref?}` → `{t:'avoid-ok', ref, target}` | ne plus être apparié avec un inconnu rencontré (`eph` ou `main`) ; `err bad-target` si ce n'est pas une rencontre récente |
@@ -140,6 +142,7 @@ Au-delà d'un plafond de la file, l'enveloppe est jetée sans le dire (voir « P
 | Rencontres récentes (pour `avoid`) | RAM | ~5 min après la fin | empreinte d'IP → (id éphémère du pair, empreinte d'IP du pair) |
 | **Journal légal** | **base séparée** (`/opt/miside/legal`, système de fichiers dédié de 2 Go, ou Durable Object `LegalLog`) | **1 an**, puis purge automatique | voir §5 |
 | Journaux d'accès HTTP | aucun | — | pas de `log` dans Caddy, `observability` désactivée chez Cloudflare |
+| Conversations avec un personnage IA | **aucun stockage** sur le relais (RAM le temps de la requête) ; transmises au fournisseur d'IA (Groq, États-Unis) | — | compteurs seulement dans `/admin/stats` (requêtes du jour, refus, filtrages) ; rien au journal légal |
 | Journaux techniques (stdout) | Docker / journald | 30 Mo par service, 1 mois | erreurs uniquement, aucun contenu, aucune IP ; coturn : rien |
 
 **Aucun outil d'analyse tiers. Aucune donnée de profil (pseudo, photo).** Le relais ne connaît que des empreintes de clés.
@@ -182,3 +185,28 @@ Limites connues :
 6. **Bannissement.** Un inconnu change de clé à chaque recherche : c'est donc l'empreinte d'IP qui compte (gardée 24 h en RAM après sa dernière connexion). Bannir une IP peut toucher d'autres personnes derrière le même CGNAT : utilisez des durées courtes.
 7. **Une seule instance** (un Durable Object, ou un VPS). C'est simple et suffisant pour quelques milliers d'utilisateurs simultanés. Au-delà, il faudra répartir les files par région.
 8. **Audit.** Ce code a été revu et testé automatiquement. Avant d'annoncer une sécurité « niveau Signal », faites faire un audit humain externe (crypto + relais).
+
+
+## 7. Personnages IA (quand personne n'est en ligne)
+
+But : que l'app ne soit jamais vide, **sans jamais faire passer une IA pour un humain** (règlement européen sur l'IA, art. 50).
+
+**Déroulé.**
+1. Le client cherche (`search`). Si personne d'autre n'attend, le relais répond `{t:'alone', bots, personas}` et **garde la connexion dans la file**.
+2. Règle « humain d'abord » : le client attend encore **1,5 s** un appariement. Une vraie personne qui arrive pendant ce délai est appariée normalement.
+3. Sinon il ouvre un salon **écrit** avec un personnage choisi au hasard (jamais deux fois de suite le même). Le salon affiche un badge « IA » à côté du pseudo et un message de départ : « Personne de dispo — tu parles à <pseudo>, une IA … messages envoyés à l'IA ». En mode vocal, le salon s'ouvre en écrit avec une ligne d'explication.
+4. Pendant ce temps, la recherche d'humain **continue en arrière-plan** (la connexion de recherche reste dans la file, relancée toutes les ~20 s). Dès qu'une personne arrive, le client bascule automatiquement vers elle. Deux personnes qui parlent chacune à une IA finissent donc par être mises ensemble.
+5. « Suivant » depuis un salon IA relance d'abord une recherche d'humain (étapes 1-3).
+
+Les messages à l'IA partent sur une **connexion éphémère dédiée** (clé jetable), jamais sur l'identité long terme. Ils ne sont **pas chiffrés de bout en bout** : le relais les transmet au fournisseur d'IA.
+
+**Fournisseur.** Toute API compatible OpenAI `chat/completions`. Par défaut **Groq** (offre gratuite) : `AI_BASE_URL=https://api.groq.com/openai/v1`, `AI_MODEL=llama-3.3-70b-versatile`, repli `AI_FALLBACK_MODEL=llama-3.1-8b-instant` (quota 429 ou modèle retiré sur le principal), garde `AI_GUARD_MODEL=openai/gpt-oss-safeguard-20b` (`off` pour désactiver). La clé `AI_API_KEY` n'existe que dans `/opt/miside/.env` (root, 600) : `sudo miside-ia` la demande sans l'afficher et redémarre le relais. Anciens noms acceptés : `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_DAILY_MAX`.
+
+**Sécurité, à chaque message.**
+- Filtre local (regex) : suicide / automutilation → réponse empathique avec le **3114** ; danger → **112** ; contenu sexuel → refus (et fin de discussion si la personne semble mineure) ; signes de minorité → consigne « strictement amical, jamais personnel ».
+- Modèle de garde (format Llama Guard `safe` / `unsafe Sx`) sur le message reçu **et** sur la réponse. S'il est indisponible (quota gratuit, panne), il est mis en pause (retry-after ou 10 min) et le filtre local reste seul : la discussion n'est pas bloquée.
+- Consigne système : pas de drague ni de contenu sexuel, jamais de rencontre ni d'échange de réseaux / numéro / photo, ne demande aucune donnée personnelle, dit honnêtement être une IA si on le lui demande sincèrement.
+- Réponse : 120 jetons max, liens / numéros / e-mails / @pseudos retirés, 2 messages max de 280 caractères.
+- Délai de 15 s ; au-delà, quota (429) ou erreur : réponse de secours courte dans le ton du personnage.
+
+**Plafonds (coût, abus).** `AI_DAILY_MAX` appels par jour (défaut 900, sous le quota gratuit de Groq ; atteint → `alone {bots:false}` : le client attend une vraie personne), par IP `AI_IP_PER_10MIN` (60) et `AI_IP_PER_DAY` (400), par connexion 1 message / 2 s (rafale 6), une requête à la fois par connexion. Aucune journalisation du contenu.

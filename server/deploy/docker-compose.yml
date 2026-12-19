@@ -16,6 +16,15 @@ services:
       TURN_SECRET: ${TURN_SECRET:?TURN_SECRET manquant}
       TURN_URLS: turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
       TURN_TTL: "600"
+      # Personnages IA (facultatif) : sans clé, désactivés. Clé ajoutée par « sudo miside-ia ».
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-https://api.groq.com/openai/v1}
+      AI_MODEL: ${AI_MODEL:-llama-3.3-70b-versatile}
+      AI_FALLBACK_MODEL: ${AI_FALLBACK_MODEL-llama-3.1-8b-instant}
+      AI_GUARD_MODEL: ${AI_GUARD_MODEL-openai/gpt-oss-safeguard-20b}
+      AI_DAILY_MAX: ${AI_DAILY_MAX:-900}
+      AI_IP_PER_10MIN: ${AI_IP_PER_10MIN:-60}
+      AI_IP_PER_DAY: ${AI_IP_PER_DAY:-400}
       # Le ramasse-miettes travaille avant que mem_limit ne tue le processus.
       NODE_OPTIONS: --max-old-space-size=384
     volumes:

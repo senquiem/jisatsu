@@ -14,6 +14,7 @@
  *  - Tout l'état de routage est en RAM. Persistant : file hors ligne chiffrée (30 j),
  *    signalements, bannissements. Journal légal séparé (IP/port/horodatage/id de connexion).
  */
+import { BotBrain, PERSONAS, personaById, publicPersona } from './bots';
 import { hmacSha256Hex, ID_RULE, ipKey, randomHex, verifySignature } from './crypto';
 import type { LegalSink } from './legal';
 import { authMessage, CLOSE, CONN_KINDS, DEFAULT_LIMITS, MODES, PROTOCOL_VERSION, REPORT_REASONS, type ConnKind, type Limits, type Mode } from './protocol';
@@ -67,7 +68,23 @@ export interface RelayOptions {
   limits?: Partial<Limits>;
   now?: () => number;
   log?: (msg: string) => void;
+  /** Personnages IA (null / clé absente = désactivés : le client attend une vraie personne). */
+  bots?: BotBrain | null;
+  botLimits?: Partial<BotLimits>;
 }
+
+export interface BotLimits {
+  /** Appels au modèle par jour (UTC), toutes IP confondues. */
+  dailyMax: number;
+  /** Messages à l'IA par IP : par 10 min et par jour. */
+  ipPer10Min: number;
+  ipPerDay: number;
+  /** Par connexion : 1 message toutes les `connEverySec` s, rafale `connBurst`. */
+  connEverySec: number;
+  connBurst: number;
+}
+
+export const DEFAULT_BOT_LIMITS: BotLimits = { dailyMax: 900, ipPer10Min: 60, ipPerDay: 400, connEverySec: 2, connBurst: 6 };
 
 interface Frame {
   t?: unknown;
@@ -125,6 +142,16 @@ export class Relay {
   private readonly avoidRate: Buckets;
   private lastSweep = 0;
 
+  private readonly bots: BotBrain | null;
+  private readonly botLimits: BotLimits;
+  private readonly botConnRate: Buckets;
+  private readonly botIpRate: Buckets;
+  private readonly botIpDaily = new Map<string, { day: number; n: number }>();
+  private botDay = { day: 0, n: 0 };
+  private readonly botBusy = new Set<string>();
+  private botRateLimited = 0;
+  private botSessions = 0;
+
   constructor(opts: RelayOptions) {
     this.limits = { ...DEFAULT_LIMITS, ...(opts.limits ?? {}) };
     this.store = opts.store;
@@ -147,6 +174,11 @@ export class Relay {
     this.reportRate = new Buckets(L.reportsPer10Min / 600, L.reportsPer10Min);
     this.reportIpRate = new Buckets(L.reportsPerIpPerDay / 86400, L.reportsPerIpPerDay);
     this.avoidRate = new Buckets(L.avoidPer10Min / 600, L.avoidPer10Min);
+    this.bots = opts.bots ?? null;
+    this.botLimits = { ...DEFAULT_BOT_LIMITS, ...(opts.botLimits ?? {}) };
+    const B = this.botLimits;
+    this.botConnRate = new Buckets(1 / B.connEverySec, B.connBurst);
+    this.botIpRate = new Buckets(B.ipPer10Min / 600, B.ipPer10Min);
   }
 
   /* ── cycle de vie ──────────────────────────────────────────────────────── */
@@ -258,10 +290,28 @@ export class Relay {
     this.sweep(now, true);
   }
 
-  stats(): { connections: number; ids: number; searching: number; presenceTokens: number; queueDropped: number } {
+  stats(): { connections: number; ids: number; searching: number; presenceTokens: number; queueDropped: number; bots: object } {
     let searching = 0;
     for (const q of this.queues.values()) searching += q.length;
-    return { connections: this.conns.size, ids: this.byId.size, searching, presenceTokens: this.tokens.size, queueDropped: this.queueDropped };
+    const day = Math.floor(this.now() / 86_400_000);
+    // Compteurs uniquement : jamais de contenu, de pseudo ni d'IP.
+    const bots = {
+      enabled: !!this.bots?.enabled,
+      model: this.bots?.enabled ? this.bots.model : null,
+      requestsToday: this.botDay.day === day ? this.botDay.n : 0,
+      dailyMax: this.botLimits.dailyMax,
+      sessions: this.botSessions,
+      rateLimited: this.botRateLimited,
+      ...(this.bots?.counters ?? {}),
+    };
+    return { connections: this.conns.size, ids: this.byId.size, searching, presenceTokens: this.tokens.size, queueDropped: this.queueDropped, bots };
+  }
+
+  /** Personnages IA disponibles maintenant (clé configurée et plafond du jour non atteint). */
+  private botsOn(now: number): boolean {
+    if (!this.bots?.enabled) return false;
+    const day = Math.floor(now / 86_400_000);
+    return !(this.botDay.day === day && this.botDay.n >= this.botLimits.dailyMax);
   }
 
   /** Nettoyage : connexions jamais authentifiées, mémoires temporaires. */
@@ -273,13 +323,14 @@ export class Relay {
     const day = Math.floor(now / 86_400_000);
     for (const [id, d] of this.senderDaily) if (d.day !== day) this.senderDaily.delete(id);
     for (const [k, d] of this.ipDaily) if (d.day !== day) this.ipDaily.delete(k);
+    for (const [k, d] of this.botIpDaily) if (d.day !== day) this.botIpDaily.delete(k);
     for (const [k, list] of this.recentMatches) {
       const keep = list.filter((e) => now - e.ts <= this.limits.avoidWindowMs);
       if (keep.length) this.recentMatches.set(k, keep);
       else this.recentMatches.delete(k);
     }
     if (force) {
-      for (const b of [this.connRate, this.authFail, this.msgRate, this.ipMsgRate, this.searchRate, this.turnRate, this.turnIpRate, this.presenceRate, this.reportRate, this.reportIpRate, this.avoidRate]) b.sweep(now);
+      for (const b of [this.botConnRate, this.botIpRate, this.connRate, this.authFail, this.msgRate, this.ipMsgRate, this.searchRate, this.turnRate, this.turnIpRate, this.presenceRate, this.reportRate, this.reportIpRate, this.avoidRate]) b.sweep(now);
       for (const [a, m] of this.avoidCache) {
         for (const [b, until] of m) if (until <= now) m.delete(b);
         if (!m.size) this.avoidCache.delete(a);
@@ -329,6 +380,8 @@ export class Relay {
         return this.avoid(conn, m, now);
       case 'got':
         return this.got(conn, m, now);
+      case 'bot':
+        return this.botChat(conn, m, now);
       case 'ping':
         return this.send(conn, { t: 'pong' });
       default:
@@ -508,7 +561,53 @@ export class Relay {
     if (!q.includes(conn)) {
       if (q.length >= this.limits.maxQueueLength) return this.err(conn, 'busy');
       q.push(conn);
+      // Personne d'autre ne cherche : le client peut proposer un personnage IA (il reste dans la file
+      // et sera apparié dès qu'une vraie personne arrive).
+      const bots = this.botsOn(now);
+      this.send(conn, bots ? { t: 'alone', bots, personas: PERSONAS.map(publicPersona) } : { t: 'alone', bots });
     }
+  }
+
+  /* ── personnages IA ────────────────────────────────────────────────────── */
+
+  /**
+   * {t:'bot', persona, history:[{r:'u'|'b', c}], ref, start?} → {t:'bot-reply', ref, parts, end?}
+   * Sans état côté serveur : le client renvoie l'historique (plafonné ici). Rien n'est journalisé.
+   * Réponse envoyée de façon asynchrone : les autres trames de la connexion ne l'attendent pas.
+   */
+  private botChat(conn: Conn, m: Frame, now: number): void {
+    const s = conn.state;
+    const ref = typeof m.ref === 'string' && REF_RULE.test(m.ref) ? m.ref : undefined;
+    // Uniquement depuis une connexion éphémère (clé jetable) : jamais liée à l'identité long terme.
+    if (s.kind !== 'eph') return this.err(conn, 'forbidden', ref);
+    const brain = this.bots;
+    if (!brain?.enabled) return this.err(conn, 'bot-off', ref);
+    const persona = personaById(m.persona);
+    if (!persona) return this.err(conn, 'bad-persona', ref);
+    const history = BotBrain.sanitize(m.history);
+    if (!history) return this.err(conn, 'bad-history', ref);
+    if (this.botBusy.has(s.connId)) return this.err(conn, 'bot-busy', ref);
+    const L = this.botLimits;
+    const day = Math.floor(now / 86_400_000);
+    if (this.botDay.day !== day) this.botDay = { day, n: 0 };
+    if (this.botDay.n >= L.dailyMax) return this.err(conn, 'bot-limit', ref);
+    const ipd = this.botIpDaily.get(s.ipKey);
+    const ipN = ipd && ipd.day === day ? ipd.n : 0;
+    if (ipN >= L.ipPerDay || !this.botConnRate.take(s.connId, now) || !this.botIpRate.take(s.ipKey, now)) {
+      this.botRateLimited++;
+      return this.err(conn, 'bot-rate', ref);
+    }
+    this.botIpDaily.set(s.ipKey, { day, n: ipN + 1 });
+    this.botDay.n++;
+    if (history.length === 1) this.botSessions++;
+    this.botBusy.add(s.connId);
+    void brain
+      .reply(persona, history)
+      .then((r) => {
+        if (this.conns.has(conn)) this.send(conn, r.end ? { t: 'bot-reply', ref, parts: r.parts, end: true } : { t: 'bot-reply', ref, parts: r.parts });
+      })
+      .catch(() => this.err(conn, 'bot-error', ref))
+      .finally(() => this.botBusy.delete(s.connId));
   }
 
   private unqueue(conn: Conn): void {

@@ -41,6 +41,23 @@ const LINGER_MS = 5 * 60_000;
 const env = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {}) as Record<string, string | undefined>;
 const timers = globalThis;
 const authMessage = (host: string, kind: Kind, nonce: string) => `miside-relay-auth-v1\n${host.toLowerCase()}\n${kind}\n${nonce}`;
+const clip = (v: unknown, n: number): string => (typeof v === 'string' ? v.slice(0, n) : '');
+/** Personnages reçus du relais : forme vérifiée, longueurs bornées, adultes uniquement. */
+function readPersonas(v: unknown): BotPersona[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .slice(0, 12)
+    .map((p: Record<string, unknown>) => ({
+      id: clip(p?.id, 24),
+      pseudo: clip(p?.pseudo, 24),
+      gender: p?.gender === 'm' ? ('m' as const) : ('f' as const),
+      age: Number(p?.age),
+      city: clip(p?.city, 40),
+      bio: clip(p?.bio, 90),
+      seed: Number(p?.seed) >>> 0,
+    }))
+    .filter((p) => /^[a-z0-9_-]{1,24}$/.test(p.id) && p.pseudo && p.age >= 18 && p.age < 40);
+}
 const hex = (u: Uint8Array) => [...u].map((x) => x.toString(16).padStart(2, '0')).join('');
 
 export interface RelayTransportOptions {
@@ -65,6 +82,25 @@ export interface RelayReport {
   evidence?: Array<{ from: 'me' | 'them'; text: string; at?: number }>;
 }
 
+/** Données publiques d'un personnage IA (envoyées par le relais dans la trame `alone`). */
+export interface BotPersona {
+  id: string;
+  pseudo: string;
+  gender: 'f' | 'm';
+  age: number;
+  city: string;
+  bio: string;
+  seed: number;
+}
+
+/** `alone` : personne d'autre ne cherche ; bots = personnages IA disponibles. */
+export interface AloneInfo {
+  bots: boolean;
+  personas: BotPersona[];
+}
+
+export type BotAnswer = { parts: string[]; end: boolean } | { error: string };
+
 export type RelayTransport = Transport & {
   iceServers(): Promise<RTCIceServer[] | null>;
   report(r: RelayReport): Promise<boolean>;
@@ -73,6 +109,11 @@ export type RelayTransport = Transport & {
   /** true = connexion principale au relais ouverte. */
   linkUp(): boolean;
   subscribeLink(l: () => void): () => void;
+  subscribeAlone(l: (info: AloneInfo) => void): () => void;
+  /** Message à un personnage IA, sur une connexion éphémère dédiée (clé jetable). null = pas de réponse. */
+  askBot(persona: string, history: Array<{ r: 'u' | 'b'; c: string }>): Promise<BotAnswer | null>;
+  /** Fin de la discussion avec l'IA : la connexion dédiée est fermée. */
+  endBot(): void;
 };
 
 export const relayUrl = (): string | null => {
@@ -291,7 +332,11 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
     return c <= PER_SENDER_PER_SEC;
   };
 
-  /* Requêtes avec réponse (TURN, signalement). */
+  const aloneListeners = new Set<(info: AloneInfo) => void>();
+  /** Connexion éphémère dédiée aux personnages IA (clé jetable, fermée à la fin de la discussion). */
+  let botLink: Link | null = null;
+
+  /* Requêtes avec réponse (TURN, signalement, IA). */
   let refSeq = 0;
   const pending = new Map<string, (m: Frame | null) => void>();
   /** Le relais ne renvoie pas `ref` dans ses réponses TURN : on les sert dans l'ordre des demandes. */
@@ -369,7 +414,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       while (pendingTurn.length && !pending.has(pendingTurn[0])) pendingTurn.shift();
       ref = pendingTurn.shift();
     }
-    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'err')) {
+    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'bot-reply' || m.t === 'err')) {
       pending.get(ref)?.(m);
       pending.delete(ref);
       return;
@@ -386,6 +431,18 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
         const fake: Envelope = { from: peer, type: 'presence', data: { eph: true, mode: m.mode === 'text' ? 'text' : 'voice', state: 'searching' } };
         emit(fake);
         timers.setTimeout(() => links.has(link.identity?.id ?? '') && emit(fake), 1500);
+        return;
+      }
+      case 'alone': {
+        if (link.kind !== 'eph' || link === botLink) return;
+        const info: AloneInfo = { bots: m.bots === true, personas: readPersonas(m.personas) };
+        aloneListeners.forEach((l) => {
+          try {
+            l(info);
+          } catch {
+            /* ignoré */
+          }
+        });
         return;
       }
       case 'presence': {
@@ -620,6 +677,8 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       });
       lingering.clear();
       presenceLink?.close();
+      botLink?.close();
+      botLink = null;
       intervals.forEach((i) => timers.clearInterval(i));
       if (active === transport) active = null;
     },
@@ -638,6 +697,25 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       if (!link) return false;
       link.send({ t: 'avoid', target });
       return true;
+    },
+
+    subscribeAlone: (l) => {
+      aloneListeners.add(l);
+      return () => aloneListeners.delete(l);
+    },
+
+    askBot: async (persona, history) => {
+      botLink ??= new Link(url, 'eph', async () => (await generateIdentity(false)).identity, onFrame, () => undefined);
+      const r = await request(botLink, { t: 'bot', persona, history }, 20_000);
+      if (!r) return null;
+      if (r.t === 'err') return { error: typeof r.code === 'string' ? r.code : 'error' };
+      const parts = Array.isArray(r.parts) ? r.parts.filter((x): x is string => typeof x === 'string' && !!x.trim()).slice(0, 3).map((x) => x.slice(0, 400)) : [];
+      return { parts, end: r.end === true };
+    },
+
+    endBot: () => {
+      botLink?.close();
+      botLink = null;
     },
 
     linkUp: () => mainUp,
@@ -698,3 +776,8 @@ export const subscribeRelayLink = (l: () => void): (() => void) => active?.subsc
 
 /** Envoie un signalement au relais de modération. */
 export const submitRelayReport = (r: RelayReport): Promise<boolean> => active?.report(r) ?? Promise.resolve(false);
+
+/** Trames `alone` du relais (personne d'autre ne cherche). */
+export const subscribeAlone = (l: (info: AloneInfo) => void): (() => void) => active?.subscribeAlone(l) ?? (() => undefined);
+export const askBot = (persona: string, history: Array<{ r: 'u' | 'b'; c: string }>): Promise<BotAnswer | null> => active?.askBot(persona, history) ?? Promise.resolve(null);
+export const endBot = (): void => active?.endBot();
