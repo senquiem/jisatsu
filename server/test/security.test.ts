@@ -272,7 +272,7 @@ describe('déploiement — coturn, compose, install.sh (H3, M2, L3, L4, M5)', ()
     for (const flag of ['--no-tcp-relay', '--no-stdout-log', '--log-file=/dev/null', '--no-multicast-peers']) assert.ok(coturn.includes(`- ${flag}`), flag);
     assert.ok(!/^\s*- --log-file=stdout/m.test(coturn));
     assert.match(coturn, /cap_drop: \[ALL\]/);
-    assert.match(coturn, /cap_add: \[SETUID, SETGID\]/);
+    assert.match(coturn, /cap_add: \[SETUID, SETGID, NET_BIND_SERVICE\]/);
     assert.match(coturn, /no-new-privileges:true/);
     for (const svc of ['relay', 'coturn']) {
       const block = y.slice(y.indexOf(`  ${svc}:`));
