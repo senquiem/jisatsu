@@ -7,7 +7,7 @@ import { boot, connect, sleep, adminFetch } from './helpers';
 type Call = { url: string; body: any };
 
 /** Faux fournisseur compatible OpenAI : chat/completions (personnage + garde). */
-function mockAi(opts: { reply?: string; guard?: (msgs: any[]) => string; status?: number; delayMs?: number; primary429?: boolean } = {}) {
+function mockAi(opts: { reply?: string; guard?: (msgs: any[]) => string; status?: number; delayMs?: number; guardDelayMs?: number; primary429?: boolean } = {}) {
   const calls: Call[] = [];
   const fn = (async (url: string | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}'));
@@ -16,6 +16,13 @@ function mockAi(opts: { reply?: string; guard?: (msgs: any[]) => string; status?
     if (opts.delayMs) {
       await new Promise((ok, ko) => {
         const t = setTimeout(ok, opts.delayMs);
+        init?.signal?.addEventListener('abort', () => (clearTimeout(t), ko(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+      });
+    }
+    const guardCall = String(body.messages?.[0]?.content ?? '').includes('classificateur');
+    if (guardCall && opts.guardDelayMs) {
+      await new Promise((ok, ko) => {
+        const t = setTimeout(ok, opts.guardDelayMs);
         init?.signal?.addEventListener('abort', () => (clearTimeout(t), ko(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
       });
     }
@@ -59,11 +66,11 @@ describe('personnages IA : cerveau', () => {
     assert.equal(ai.calls.length, 0);
   });
 
-  it('garde « unsafe S12 » sur l’entrée : refus poli, pas d’appel au personnage', async () => {
-    const ai = mockAi({ guard: () => 'unsafe\nS12' });
+  it('garde « unsafe S12 » sur l’entrée : refus poli, la réponse du personnage est jetée', async () => {
+    const ai = mockAi({ guard: () => 'unsafe\nS12', reply: 'REPONSE_PERSONNAGE' });
     const r = await brain({ fetch: ai.fn }).reply(lea, [{ r: 'u', c: 'on se fait un truc ?' }]);
     assert.equal(r.kind, 'safety');
-    assert.equal(ai.calls.filter((c) => c.body.model === 'primary').length, 0);
+    assert.ok(!r.parts.join(' ').includes('REPONSE_PERSONNAGE'));
   });
 
   it('garde « unsafe » sur la sortie : réponse remplacée', async () => {
@@ -111,11 +118,19 @@ describe('personnages IA : cerveau', () => {
     assert.ok(ai.calls.some((c) => c.body.model === 'small'));
   });
 
-  it('délai dépassé : réponse de secours dans le ton du personnage', async () => {
+  it('délai dépassé : pas de fausse réplique (kind down, aucun message)', async () => {
     const ai = mockAi({ delayMs: 500 });
     const r = await brain({ fetch: ai.fn, timeoutMs: 80 }).reply(lea, [{ r: 'u', c: 'yo' }]);
-    assert.equal(r.kind, 'fallback');
-    assert.ok(lea.stall.includes(r.parts[0]));
+    assert.equal(r.kind, 'down');
+    assert.equal(r.parts.length, 0);
+  });
+
+  it('garde lente : ne bloque pas la réponse', async () => {
+    const ai = mockAi({ guardDelayMs: 6000 });
+    const t0 = Date.now();
+    const r = await brain({ fetch: ai.fn, timeoutMs: 15000 }).reply(lea, [{ r: 'u', c: 'yo' }]);
+    assert.equal(r.kind, 'ok');
+    assert.ok(Date.now() - t0 < 5500);
   });
 
   it('liens, numéros, e-mails, @pseudos retirés', () => {

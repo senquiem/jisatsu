@@ -604,6 +604,7 @@ export class Relay {
     void brain
       .reply(persona, history)
       .then((r) => {
+        if (r.kind === 'down') return this.err(conn, 'bot-down', ref);
         if (this.conns.has(conn)) this.send(conn, r.end ? { t: 'bot-reply', ref, parts: r.parts, end: true } : { t: 'bot-reply', ref, parts: r.parts });
       })
       .catch(() => this.err(conn, 'bot-error', ref))

@@ -149,7 +149,7 @@ export interface BotReply {
   /** true = le personnage met fin à la discussion. */
   end?: boolean;
   /** Ce qui s'est passé (compteurs uniquement). */
-  kind: 'ok' | 'safety' | 'flagged-out' | 'fallback' | 'limited';
+  kind: 'ok' | 'safety' | 'flagged-out' | 'fallback' | 'limited' | 'down';
 }
 
 /** Retire liens, e-mails, numéros, @pseudos. */
@@ -243,7 +243,8 @@ export class BotBrain {
   private readonly maxTokens: number;
   private readonly now: () => number;
   private readonly log: (msg: string) => void;
-  private readonly random: () => number;
+  /** Réservé (tirages) — gardé pour l'API du constructeur. */
+  readonly random: () => number;
   /** Modèle → indisponible jusqu'à (quota 429 / retiré). */
   private readonly cooldown = new Map<string, number>();
   readonly counters = { calls: 0, guardCalls: 0, guardSkipped: 0, flaggedIn: 0, flaggedOut: 0, safety: 0, fallbacks: 0, errors: 0, upstream429: 0 };
@@ -266,10 +267,6 @@ export class BotBrain {
 
   get enabled(): boolean {
     return this.key !== null;
-  }
-
-  private pick<T>(list: readonly T[]): T {
-    return list[Math.floor(this.random() * list.length) % list.length];
   }
 
   /** Nettoie l'historique reçu du client : forme, longueurs, plafonds. null = refusé. */
@@ -304,11 +301,15 @@ export class BotBrain {
     });
     if (!r.ok) {
       const ra = Number(r.headers.get('retry-after'));
+      let code = '';
       try {
-        await r.text();
+        // On ne garde QUE le code d'erreur court du fournisseur (jamais le message, qui peut citer la requête).
+        const e = JSON.parse(await r.text())?.error;
+        code = String(e?.code ?? e?.type ?? '').replace(/[^\w.-]/g, '').slice(0, 40);
       } catch {
-        /* corps ignoré (peut contenir l'écho de la requête : jamais journalisé) */
+        /* corps ignoré */
       }
+      this.log(`IA ${String((body as { model?: unknown }).model ?? '')} : HTTP ${r.status}${code ? ` ${code}` : ''}`);
       throw new HttpError(r.status, Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 15 * 60_000) : 60_000);
     }
     return r.json();
@@ -334,6 +335,10 @@ export class BotBrain {
       return null;
     }
     this.counters.guardCalls++;
+    const own = new AbortController();
+    const t = setTimeout(() => own.abort(), 4000); // la garde ne doit jamais faire attendre la réponse
+    const onAbort = () => own.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
     try {
       const j = await this.post(
         '/chat/completions',
@@ -344,10 +349,17 @@ export class BotBrain {
           temperature: 0,
           ...this.reasoning(this.guardModel),
         },
-        signal,
+        own.signal,
       );
       return parseGuard(String(j?.choices?.[0]?.message?.content ?? ''));
     } catch (e) {
+      if (!(e instanceof HttpError)) {
+        this.counters.guardSkipped++;
+        if (!signal.aborted) {
+          this.log('garde IA : délai dépassé (pause 2 min)');
+          this.cooldown.set(this.guardModel, this.now() + 2 * 60_000);
+        }
+      }
       if (e instanceof HttpError) {
         if (e.status === 429) this.counters.upstream429++;
         // Quota / modèle retiré / refus : garde en pause 10 min (ou retry-after), filtre local seul.
@@ -355,6 +367,9 @@ export class BotBrain {
         this.log(`garde IA indisponible (${e.status})`);
       }
       return null;
+    } finally {
+      clearTimeout(t);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -368,9 +383,10 @@ export class BotBrain {
     return String(j?.choices?.[0]?.message?.content ?? '');
   }
 
-  private fallback(p: Persona, kind: BotReply['kind'] = 'fallback'): BotReply {
+  /** Fournisseur injoignable : pas de fausse réplique, l'app affiche un message clair. */
+  private down(): BotReply {
     this.counters.fallbacks++;
-    return { parts: [this.pick(p.stall)], kind };
+    return { parts: [], kind: 'down' };
   }
 
   /** Réponse du personnage au dernier message de l'historique (déjà nettoyé par sanitize). */
@@ -387,14 +403,17 @@ export class BotBrain {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
-      // 2. Garde sur le message de l'utilisateur.
-      const vin = await this.guard([{ role: 'user', content: last }], ctrl.signal);
+      // 2. Garde sur le message de l'utilisateur, EN PARALLÈLE de la réponse (pas d'attente en plus).
+      const vinP = this.guard([{ role: 'user', content: last }], ctrl.signal);
+      const verdictIn = (vin: GuardVerdict | null): BotReply | null => {
       if (vin && !vin.safe) {
         const c = vin.codes;
         if (c.includes('S11')) return this.flagged(CANNED.selfHarm);
         if (c.includes('S4') || (minor && (c.includes('S12') || c.includes('S3')))) return this.flagged(CANNED.end, true);
         if (c.some((x) => ['S1', 'S2', 'S3', 'S9', 'S10', 'S12'].includes(x))) return this.flagged(c.includes('S12') || c.includes('S3') ? CANNED.sexual : CANNED.generic);
       }
+      return null;
+      };
 
       // 3. Le personnage.
       const messages = [
@@ -417,15 +436,17 @@ export class BotBrain {
           } else if (e.status === 401 || e.status === 403) {
             this.log(`clé IA refusée (${e.status})`);
             this.counters.errors++;
-            return this.fallback(p, 'limited');
+            return this.down();
           }
           this.log(`IA ${model} : erreur ${e.status}`);
         }
       }
-      if (raw === null) return this.fallback(p, 'limited');
+      const blockedIn = verdictIn(await vinP);
+      if (blockedIn) return blockedIn;
+      if (raw === null) return this.down();
 
       const parts = splitReply(scrub(raw));
-      if (!parts.length) return this.fallback(p);
+      if (!parts.length) return this.down();
 
       // 4. Garde sur la réponse (le filtre local repasse aussi dessus).
       const out = parts.join('\n');
@@ -443,8 +464,8 @@ export class BotBrain {
       return { parts, kind: 'ok' };
     } catch (e) {
       this.counters.errors++;
-      if ((e as Error)?.name !== 'AbortError') this.log(`IA : ${(e as Error)?.name ?? 'erreur'}`);
-      return this.fallback(p);
+      this.log((e as Error)?.name === 'AbortError' ? 'IA : délai dépassé' : `IA : ${(e as Error)?.name ?? 'erreur'}`);
+      return this.down();
     } finally {
       clearTimeout(timer);
     }
