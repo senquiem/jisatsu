@@ -50,7 +50,9 @@ services:
     user: "0:0"                 # lit le certificat de Caddy au démarrage, puis abandonne ses droits (--proc-user)
     # Root SANS capacités : seules celles qu'il faut pour descendre vers nobody:nogroup.
     cap_drop: [ALL]
-    cap_add: [SETUID, SETGID]
+    # NET_BIND_SERVICE : le binaire turnserver de l'image porte cette capacité de fichier ; sans elle dans
+    # l'ensemble autorisé, execve échoue (code 126) quand no-new-privileges est actif.
+    cap_add: [SETUID, SETGID, NET_BIND_SERVICE]
     security_opt: [no-new-privileges:true]
     mem_limit: 512m
     pids_limit: 256
