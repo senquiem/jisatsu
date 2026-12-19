@@ -36,6 +36,7 @@ const PKX_RETRY_MS = 10 * 60_000;
 const MAX_QUEUED_AGE_MS = 31 * 24 * 3600_000;
 const PER_SENDER_PER_SEC = 30;
 const MAX_PENDING_VERIFY = 256;
+const LINGER_MS = 5 * 60_000;
 
 const env = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {}) as Record<string, string | undefined>;
 const timers = globalThis;
@@ -67,12 +68,11 @@ export interface RelayReport {
 export type RelayTransport = Transport & {
   iceServers(): Promise<RTCIceServer[] | null>;
   report(r: RelayReport): Promise<boolean>;
-  /**
-   * Demande au relais de ne plus jamais nous apparier avec ce pair (id éphémère) : 24 h, entre adresses IP,
-   * symétrique. Pendant la rencontre et jusqu'à ~5 min après. Un signalement fait déjà la même chose.
-   * Envoi sans attente de réponse (le relais répond {t:'avoid-ok'} ou {t:'err', code:'bad-target'}).
-   */
+  /** Demande au relais de ne plus jamais nous apparier avec ce pair (id éphémère). */
   avoid(target: string): boolean;
+  /** true = connexion principale au relais ouverte. */
+  linkUp(): boolean;
+  subscribeLink(l: () => void): () => void;
 };
 
 export const relayUrl = (): string | null => {
@@ -99,20 +99,35 @@ class Link {
   private readonly getIdentity: () => Promise<SigningIdentity>;
   private readonly onFrame: (link: Link, m: Frame) => void;
   private readonly onReady: (link: Link) => void;
+  private readonly onDown: (link: Link) => void;
 
-  constructor(url: string, kind: Kind, getIdentity: () => Promise<SigningIdentity>, onFrame: (link: Link, m: Frame) => void, onReady: (link: Link) => void) {
+  constructor(
+    url: string,
+    kind: Kind,
+    getIdentity: () => Promise<SigningIdentity>,
+    onFrame: (link: Link, m: Frame) => void,
+    onReady: (link: Link) => void,
+    onDown: (link: Link) => void = () => undefined,
+  ) {
     this.url = url;
     this.kind = kind;
     this.getIdentity = getIdentity;
     this.onFrame = onFrame;
     this.onReady = onReady;
+    this.onDown = onDown;
     void this.connect();
   }
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
     this.identity = await this.getIdentity();
-    const ws = new WebSocket(this.url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.url);
+    } catch {
+      timers.setTimeout(() => void this.connect(), 30_000);
+      return;
+    }
     this.ws = ws;
     const host = new URL(this.url).host;
     ws.onmessage = (e) => {
@@ -140,16 +155,23 @@ class Link {
       }
       this.onFrame(this, m);
     };
-    ws.onclose = (e) => {
+    let handled = false;
+    const down = (code: number) => {
+      if (handled || this.ws !== ws) return;
+      handled = true;
+      const was = this.ready;
       this.ready = false;
       if (this.pinger) timers.clearInterval(this.pinger);
       if (this.stopped) return;
+      if (was) this.onDown(this);
       // Banni (4003) : on ne martèle pas le relais.
-      const wait = e.code === 4003 || e.code === 4030 ? 10 * 60_000 : this.backoff * (0.75 + Math.random() / 2);
+      const wait = code === 4003 || code === 4030 ? 10 * 60_000 : this.backoff * (0.75 + Math.random() / 2);
       this.backoff = Math.min(this.backoff * 2, 30_000);
       timers.setTimeout(() => void this.connect(), wait);
     };
-    ws.onerror = () => undefined;
+    ws.onclose = (e) => down(e.code);
+    // Certains échecs (connexion refusée par la CSP, réseau coupé) ne déclenchent qu'« error » : on réessaie quand même.
+    ws.onerror = () => timers.setTimeout(() => ws.readyState === 3 && down(1006), 1000);
   }
 
   send(obj: object): void {
@@ -228,6 +250,17 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   const links = new Map<string, { identity: SigningIdentity; link: Link }>();
   let mainId: string | null = null;
   let presenceLink: Link | null = null;
+  /** Connexions éphémères retirées après une rencontre : gardées ~5 min pour avoid / report. */
+  const lingering = new Map<string, { link: Link; timer: ReturnType<typeof setTimeout> }>();
+  /** Présence masquée (compte déconnecté) : aucun jeton envoyé, personne ne nous voit en ligne. */
+  let hidden = false;
+  let mainUp = false;
+  const linkListeners = new Set<() => void>();
+  const setMainUp = (up: boolean) => {
+    if (up === mainUp) return;
+    mainUp = up;
+    linkListeners.forEach((l) => l());
+  };
   const intervals: Array<ReturnType<typeof setInterval>> = [];
 
   const emit = (m: Envelope) =>
@@ -311,6 +344,8 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
     const peeked = peekEnvelope(wire, at);
     if (!peeked) return;
     const { payload } = peeked;
+    // Seuls les types prévus pour la file hors ligne peuvent arriver « en différé » (anti-rejeu par un relais compromis).
+    if (queued && !STORE_TYPES.has(payload.type)) return;
     // Le relais annonce l'expéditeur authentifié ; il doit coïncider avec la signature.
     if (payload.from !== m.from || payload.to !== link.identity.id) return;
     if (seen.has(payload.n) || inFlight >= MAX_PENDING_VERIFY || !allow(payload.from)) return;
@@ -334,7 +369,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       while (pendingTurn.length && !pending.has(pendingTurn[0])) pendingTurn.shift();
       ref = pendingTurn.shift();
     }
-    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'avoid-ok' || m.t === 'err')) {
+    if (ref && (m.t === 'turn' || m.t === 'report-ok' || m.t === 'err')) {
       pending.get(ref)?.(m);
       pending.delete(ref);
       return;
@@ -358,13 +393,14 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
         const friend = tokenOwner.get(m.token);
         if (!friend) return;
         if (m.online === true) {
+          if (hidden) return;
           const was = onlineFriends.has(friend);
           onlineFriends.add(friend);
           if (!was) emit({ from: friend, type: 'presence', data: {} });
         } else {
           // Hors ligne seulement si aucun autre jeton de cet ami n'est encore « en ligne ».
           onlineTokens.delete(m.token);
-          if (![...onlineTokens].some((t) => tokenOwner.get(t) === friend)) onlineFriends.delete(friend);
+          if (![...onlineTokens].some((t) => tokenOwner.get(t) === friend)) dropFriend(friend);
           return;
         }
         onlineTokens.add(m.token);
@@ -378,6 +414,14 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
   const tokenOwner = new Map<string, string>();
   const onlineTokens = new Set<string>();
   const onlineFriends = new Set<string>();
+  /** Ami plus en ligne : le Lobby le retire tout de suite (sans attendre 11 s sans présence). */
+  const dropFriend = (friend: string) => {
+    if (onlineFriends.delete(friend)) emit({ from: friend, type: 'presence', data: { offline: true } });
+  };
+  const dropAllFriends = () => {
+    onlineTokens.clear();
+    [...onlineFriends].forEach(dropFriend);
+  };
   let presenceKey: Promise<CryptoKeyPair> | null = null;
   let myPresencePub: string | null = null;
   const sharedKeys = new Map<string, Promise<CryptoKey>>();
@@ -466,14 +510,15 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
         next.set(hex(mac.slice(0, 16)), f);
       }
     }
-    const list = [...next.keys()].sort();
-    const sig = list.join(',');
+    const list = hidden ? [] : [...next.keys()].sort();
+    const sig = (hidden ? 'hidden:' : '') + list.join(',');
     if (!force && sig === lastTokens && now - lastTokensAt < PRESENCE_REFRESH_MS) return;
     lastTokens = sig;
     lastTokensAt = now;
     tokenOwner.clear();
     next.forEach((f, t) => tokenOwner.set(t, f));
-    for (const f of onlineFriends) if (!friends.includes(f)) onlineFriends.delete(f);
+    for (const f of onlineFriends) if (!friends.includes(f)) dropFriend(f);
+    if (hidden) dropAllFriends();
     presenceLink.send({ t: 'presence', tokens: list });
   };
 
@@ -492,14 +537,17 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       () => {
         // Nouvelle connexion : le relais a oublié nos jetons, l'état « en ligne » repart de zéro
         // (sinon un ami parti pendant la coupure resterait affiché en ligne indéfiniment).
-        onlineTokens.clear();
-        onlineFriends.clear();
+        dropAllFriends();
         void refreshPresence(true);
       },
+      // Connexion perdue : on ne sait plus qui est en ligne → tout le monde hors ligne tout de suite.
+      () => dropAllFriends(),
     );
     intervals.push(
       timers.setInterval(() => {
-        // Le Lobby oublie un ami après 11 s sans présence : on lui rappelle ceux qui sont en ligne.
+        // Le Lobby oublie un ami après 11 s sans présence : on lui rappelle ceux qui sont en ligne
+        // (seulement si la connexion de présence est ouverte : sinon on n'en sait rien).
+        if (!presenceLink?.ready || hidden) return;
         onlineFriends.forEach((f) => emit({ from: f, type: 'presence', data: {} }));
       }, FRIEND_PRESENCE_EVERY),
       timers.setInterval(() => void refreshPresence(), 60_000),
@@ -544,22 +592,58 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       if (links.has(identity.id)) return;
       // La première identité est l'identité long terme de l'appareil ; les suivantes, les éphémères de recherche.
       const kind: Kind = mainId === null ? 'main' : 'eph';
-      const link = new Link(url, kind, async () => identity, onFrame, () => undefined);
+      const link =
+        kind === 'main'
+          ? new Link(url, kind, async () => identity, onFrame, () => setMainUp(true), () => setMainUp(false))
+          : new Link(url, kind, async () => identity, onFrame, () => undefined);
       links.set(identity.id, { identity, link });
       if (kind === 'main') startMain(identity);
     },
     removeIdentity: (id) => {
       const entry = links.get(id);
       if (!entry || id === mainId) return;
-      entry.link.close();
       links.delete(id);
+      if (entry.link.peers.size === 0) return entry.link.close();
+      // Rencontre récente : la connexion reste ouverte ~5 min (signalement / avoid), sans rien recevoir pour l'app.
+      const timer = timers.setTimeout(() => {
+        lingering.delete(id);
+        entry.link.close();
+      }, LINGER_MS);
+      lingering.set(id, { link: entry.link, timer });
     },
     close: () => {
       links.forEach(({ link }) => link.close());
       links.clear();
+      lingering.forEach(({ link, timer }) => {
+        timers.clearTimeout(timer);
+        link.close();
+      });
+      lingering.clear();
       presenceLink?.close();
       intervals.forEach((i) => timers.clearInterval(i));
       if (active === transport) active = null;
+    },
+
+    setHidden: (h) => {
+      if (h === hidden) return;
+      hidden = h;
+      if (h) dropAllFriends();
+      void refreshPresence(true);
+    },
+
+    // avoidPeer: doit rester identique à miside-server/client/relayTransport.ts
+    avoid: (target) => {
+      const all = [...links.values(), ...lingering.values()].map((e) => e.link);
+      const link = all.find((l) => l.kind === 'eph' && l.peers.has(target));
+      if (!link) return false;
+      link.send({ t: 'avoid', target });
+      return true;
+    },
+
+    linkUp: () => mainUp,
+    subscribeLink: (l) => {
+      linkListeners.add(l);
+      return () => linkListeners.delete(l);
     },
 
     /** Identifiants TURN éphémères (demandés de préférence via une connexion éphémère). */
@@ -577,7 +661,7 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
 
     report: async (rep) => {
       const REASONS = ['spam', 'harassment', 'sexual', 'minor', 'violence', 'hate', 'illegal', 'impersonation', 'other'];
-      const all = [...links.values()].map((e) => e.link);
+      const all = [...links.values(), ...lingering.values()].map((e) => e.link);
       // Un inconnu se signale depuis la connexion éphémère qui l'a rencontré (le relais le sait apparié).
       const link = all.find((l) => l.kind === 'eph' && l.peers.has(rep.target)) ?? all.find((l) => l.kind === 'main');
       if (!link) return false;
@@ -592,18 +676,6 @@ export function createRelayTransport(opts: RelayTransportOptions = {}): RelayTra
       });
       return !!r && r.t === 'report-ok';
     },
-
-    // avoidPeer: doit rester identique à onde/src/services/relayTransport.ts (même forme d'API)
-    avoid: (target) => {
-      if (!/^[0-9a-f]{40}$/.test(target)) return false;
-      const all = [...links.values()].map((e) => e.link).filter((l) => l.kind !== 'presence');
-      // De préférence la connexion éphémère qui l'a rencontré ; sinon une autre (même IP) : le relais
-      // se souvient ~5 min des rencontres récentes de cette adresse, même si la connexion a été fermée.
-      const link = all.find((l) => l.kind === 'eph' && l.peers.has(target)) ?? all.find((l) => l.kind === 'eph') ?? all.find((l) => l.kind === 'main');
-      if (!link) return false;
-      link.send({ t: 'avoid', target });
-      return true;
-    },
   };
   let iceCache: { servers: RTCIceServer[]; until: number } | null = null;
   active = transport;
@@ -616,9 +688,13 @@ export const getRelayTransport = (): RelayTransport | null => active;
 /** Serveurs TURN éphémères pour RTCPeerConnection (null si pas de relais / pas de TURN). */
 export const relayIceServers = (): Promise<RTCIceServer[] | null> => active?.iceServers() ?? Promise.resolve(null);
 
+// avoidPeer: doit rester identique à miside-server/client/relayTransport.ts
+/** Ne plus être apparié avec ce pair (id éphémère) : envoyé depuis la connexion éphémère qui l'a rencontré. */
+export const avoidPeer = (target: string): boolean => active?.avoid(target) ?? false;
+
+/** Connexion principale au relais : true = ouverte (ou pas de relais du tout). */
+export const relayLinkUp = (): boolean => (active ? active.linkUp() : true);
+export const subscribeRelayLink = (l: () => void): (() => void) => active?.subscribeLink(l) ?? (() => undefined);
+
 /** Envoie un signalement au relais de modération. */
 export const submitRelayReport = (r: RelayReport): Promise<boolean> => active?.report(r) ?? Promise.resolve(false);
-
-// avoidPeer: doit rester identique à onde/src/services/relayTransport.ts
-/** Ne plus être apparié avec ce pair (id éphémère) — voir RelayTransport.avoid. */
-export const avoidPeer = (target: string): boolean => active?.avoid(target) ?? false;
