@@ -257,3 +257,23 @@ describe('personnages IA : relais', () => {
     srv = null;
   });
 });
+
+describe('personnages IA : modèles retirés', () => {
+  it('modèles configurés en 404 : bascule sur un modèle trouvé dans /models', async () => {
+    const calls: string[] = [];
+    const fn = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith('/models')) return Response.json({ data: [{ id: 'openai/gpt-oss-safeguard-20b' }, { id: 'whisper-large-v3' }, { id: 'qwen/qwen3.8-27b' }] });
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      calls.push(body.model);
+      if (body.model === 'old-a' || body.model === 'old-b') return new Response('{"error":{"code":"model_not_found"}}', { status: 404 });
+      return Response.json({ choices: [{ message: { content: 'yo ça va et toi ?' } }] });
+    }) as typeof fetch;
+    const b = new BotBrain({ apiKey: 'test-key-0123456789', model: 'old-a', fallbackModel: 'old-b', guardModel: 'off', fetch: fn });
+    const r = await b.reply(PERSONAS[0], [{ r: 'u', c: 'salut' }]);
+    assert.equal(r.kind, 'ok');
+    assert.ok(calls.includes('qwen/qwen3.8-27b'));
+    const r2 = await b.reply(PERSONAS[0], [{ r: 'u', c: 'salut' }, { r: 'b', c: 'yo' }, { r: 'u', c: 'tu fais quoi' }]);
+    assert.equal(r2.kind, 'ok');
+  });
+});

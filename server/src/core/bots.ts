@@ -102,7 +102,8 @@ const RULES = `Contexte : MiSide est une app française de discussion anonyme en
 Comment tu écris :
 - Comme un vrai texto : 1 à 2 lignes courtes, jamais de paragraphe, jamais de liste, pas de formules toutes faites ni de ton d'assistant.
 - Français familier, tutoiement, argot léger. Pas de vulgarité gratuite.
-- Réagis précisément à ce que la personne vient de dire (reprends un détail), donne ton avis ou un petit truc sur toi, et pose souvent une question en retour.
+- Réponds d'abord VRAIMENT à ce que la personne vient de dire ou demander (si c'est une question, tu y réponds), comme dans une vraie conversation. Puis éventuellement ton avis ou un petit truc sur toi, et parfois une question en retour (pas à chaque message).
+- Ne répète pas ses mots, ne recommence pas par « salut » si vous vous êtes déjà dit bonjour, ne change pas de sujet sans raison.
 - Parfois tu peux envoyer 2 messages : sépare-les par un retour à la ligne.
 - Garde en tête toute la conversation. Fautes de frappe très rares.
 - Si on te demande sincèrement si tu es une IA / un bot / un humain : dis honnêtement que tu es une IA (un personnage), sans en faire des tonnes, puis continue naturellement. Ne prétends JAMAIS être humain. Sinon reste dans ton personnage.
@@ -213,8 +214,8 @@ export interface BotBrainOptions {
 
 export const DEFAULT_AI = {
   baseUrl: 'https://api.groq.com/openai/v1',
-  model: 'llama-3.3-70b-versatile',
-  fallbackModel: 'llama-3.1-8b-instant',
+  model: 'openai/gpt-oss-120b',
+  fallbackModel: 'openai/gpt-oss-20b',
   guardModel: 'openai/gpt-oss-safeguard-20b',
 } as const;
 
@@ -315,17 +316,48 @@ export class BotBrain {
     return r.json();
   }
 
+  /** Modèle trouvé automatiquement dans le catalogue du fournisseur si les modèles configurés sont retirés. */
+  private discovered: string | null = null;
+  private discoveredAt = 0;
+
+  private async discover(signal: AbortSignal): Promise<string | null> {
+    if (this.now() - this.discoveredAt < 60 * 60_000) return this.discovered;
+    this.discoveredAt = this.now();
+    try {
+      const r = await this.fetchFn(`${this.base}/models`, { headers: { authorization: `Bearer ${this.key}` }, signal });
+      if (!r.ok) return this.discovered;
+      const ids: string[] = ((await r.json())?.data ?? []).map((m: { id?: unknown }) => String(m?.id ?? '')).filter(Boolean);
+      const prefs = [/gpt-oss-120b$/, /gpt-oss-20b$/, /qwen.*\d+b$/i, /llama.*\d+b/i, /mistral|gemma/i];
+      const skip = /guard|safeguard|whisper|tts|orpheus|compound|vision|embed/i;
+      for (const re of prefs) {
+        const hit = ids.find((id) => re.test(id) && !skip.test(id) && id !== this.model && id !== this.fallbackModel);
+        if (hit) {
+          this.discovered = hit;
+          this.log(`IA : modèle de secours trouvé automatiquement (${hit})`);
+          break;
+        }
+      }
+    } catch {
+      /* catalogue injoignable : on réessaiera dans une heure */
+    }
+    return this.discovered;
+  }
+
   private available(model: string): boolean {
     return !!model && (this.cooldown.get(model) ?? 0) <= this.now();
   }
 
   private reasoning(model: string): object {
     // Modèles « à raisonnement » (gpt-oss…) : effort minimal, raisonnement masqué, marge de jetons.
-    return /gpt-oss|qwen3|deepseek-r1/i.test(model) ? { reasoning_effort: 'low', reasoning_format: 'hidden' } : {};
+    // Groq : gpt-oss refuse reasoning_format (→ include_reasoning) ; qwen accepte reasoning_effort « none ».
+    if (/gpt-oss/i.test(model)) return { reasoning_effort: 'low', include_reasoning: false };
+    if (/qwen/i.test(model)) return { reasoning_effort: 'none' };
+    if (/deepseek-r1/i.test(model)) return { reasoning_format: 'hidden' };
+    return {};
   }
 
   private tokensFor(model: string, base: number): number {
-    return /gpt-oss|qwen3|deepseek-r1/i.test(model) ? base + 400 : base;
+    return /gpt-oss|deepseek-r1/i.test(model) ? base + 400 : base;
   }
 
   /** Modèle de garde : verdict, ou null s'il est indisponible (on garde alors le filtre local seul). */
@@ -421,9 +453,11 @@ export class BotBrain {
         ...history.map((t) => ({ role: t.r === 'u' ? 'user' : 'assistant', content: t.c })),
       ];
       let raw: string | null = null;
-      for (const model of [this.model, this.fallbackModel]) {
-        if (!this.available(model)) continue;
-        try {
+      const candidates = [this.model, this.fallbackModel];
+      if (this.discovered) candidates.push(this.discovered);
+      for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i];
+        if (this.available(model)) try {
           raw = await this.complete(model, messages, ctrl.signal);
           break;
         } catch (e) {
@@ -432,13 +466,18 @@ export class BotBrain {
             this.counters.upstream429++;
             this.cooldown.set(model, this.now() + e.retryAfterMs);
           } else if (e.status === 400 || e.status === 404) {
-            this.cooldown.set(model, this.now() + 10 * 60_000); // modèle retiré / inconnu
+            this.cooldown.set(model, this.now() + (e.status === 404 ? 6 * 60 * 60_000 : 10 * 60_000)); // modèle retiré / inconnu
           } else if (e.status === 401 || e.status === 403) {
             this.log(`clé IA refusée (${e.status})`);
             this.counters.errors++;
             return this.down();
           }
           this.log(`IA ${model} : erreur ${e.status}`);
+        }
+        if (i === candidates.length - 1 && raw === null) {
+          // Rien n'a marché : on cherche un modèle encore servi dans le catalogue du fournisseur (une fois par heure).
+          const d = await this.discover(ctrl.signal);
+          if (d && !candidates.includes(d) && this.available(d)) candidates.push(d);
         }
       }
       const blockedIn = verdictIn(await vinP);
